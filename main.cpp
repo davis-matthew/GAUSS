@@ -358,11 +358,14 @@ class SequenceTransform
 
       SequenceTransform(int t_offset, long long resultA, long long resultB, long long targetA, long long targetB) : offset(t_offset)
       {
+        //std::cout << "constructor: " << resultA << " " << resultB << " " << targetA << " " << targetB << " " << offset << "\n";
         num = (resultB - resultA);
         den = (targetB - targetA);
 
-        num /= std::gcd(num, den);
-        den /= std::gcd(num, den);
+        long long gcd = std::gcd(num, den);
+
+        num /= gcd;
+        den /= gcd;
 
         assert(num != 0);
         assert(den != 0);
@@ -402,6 +405,7 @@ class SequenceTransform
           {
             return std::nullopt;
           }
+
 
           //std::cout << "positive offset: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
 
@@ -448,14 +452,17 @@ class SequenceTransform
           {
             if (i >= results.size() || (offset+i) >= target.size())
             {
+              //std::cout << "bad case 1\n";
               return false;
             }
             else if (!results[i].has_value() || !target[offset+i].has_value())
             {
+              //std::cout << "bad case 2\n";
               bad_count++;
             }
             else if (results[i].value() != b + ((target[offset + i].value() * num) / den))
             {
+              //std::cout << "bad case 3: " << results[i].value() << " " << target[offset + i].value() << " " << *this << "\n";
               return false;
             }
           }
@@ -589,6 +596,7 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
         DEF_SEQ defined_values;
         for (OLL v : values)
         {
+
           assert(v.has_value());
           defined_values.push_back(v.value());
         }
