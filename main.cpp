@@ -61,6 +61,7 @@
 #define MIN_POSSIBLE_OFFSET 2
 #define TIMEOUT_MS 10000
 #define USE_TIMEOUT false
+#define HASHED_SEQUENCE_FILENAME "subsequence_map"
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -143,6 +144,7 @@ std::pair<std::string, SEQ> ParseLine(std::string line)
 #include <cstring>
 #include <cerrno>
 #include <iostream>
+#include <filesystem>
 
 long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     long long hash = seed;
@@ -622,7 +624,75 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
   }
 }
 
+void serialize_subsequence_map(std::unordered_map<long long, std::unordered_set<std::string>> &subsequences, const std::string &filename)
+{
+  std::ofstream out(filename);
+  for (const auto& [key, set] : subsequences) {
+      out << key;
+      for (const auto& str : set) {
+          out << " " << str;
+      }
+      out << "\n";
+  }
+  out.close();
+}
 
+std::unordered_map<long long, std::unordered_set<std::string>> deserialize_subsequence_map(const std::string& filename) {
+    std::unordered_map<long long, std::unordered_set<std::string>> result;
+    std::ifstream in(filename);
+    std::string line;
+
+    while (std::getline(in, line)) {
+        std::istringstream iss(line);
+        long long key;
+        iss >> key;
+        std::string value;
+        while (iss >> value) {
+            result[key].insert(value);
+        }
+    }
+
+    in.close();
+    return result;
+}
+
+std::unordered_map<long long, std::unordered_set<std::string>> generate_subsequence_map(const std::string& filename, std::unordered_map<std::string, SEQ> &raw_sequences){
+  std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
+  for (auto& [name, sequence] : raw_sequences)
+  {
+    //std::cout << name << "\n";
+    for (int i = 0; i < sequence.size() - (SUBSEQUENCE_LEN - 1); i++)
+    {
+      SEQ subvector(sequence.begin() + i, sequence.being() + i + SUBSEQUENCE_LEN);
+      DEF_SEQ def_subvector;
+      int last_undef = -1;
+      for (int j = 0; j < SUBSEQUENCE_LEN; j++)
+      {
+        //std::cout << " --> j = " << j << "\n";
+        if (!subvector[j].has_value())
+        {
+          last_undef = j;
+        }
+        else
+        {
+          def_subvector.push_back(subvector[j].value());
+        }
+      }
+      if (last_undef != -1)
+      {
+        i += last_undef;
+        continue;
+      }
+      // + "." + std::to_string(i)
+      subsequences[hash_sequence(normalize(def_subvector))].insert(name);
+      count++;
+    }
+  }
+
+  serialize_subsequence_map(subsequences,filename);
+
+  return subsequences;
+}
 
 int main(int argc, char* argv[])
 {
@@ -666,36 +736,11 @@ int main(int argc, char* argv[])
 
   int count = 0;
   std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
-  for (auto& [name, sequence] : raw_sequences)
-  {
-    //std::cout << name << "\n";
-    for (int i = 0; i < sequence.size() - (SUBSEQUENCE_LEN - 1); i++)
-    {
-      //std::cout << " --> i = " << i << "\n"; 
-      SEQ subvector(sequence.begin() + i, sequence.begin() + i + SUBSEQUENCE_LEN);
-      DEF_SEQ def_subvector;
-      int last_undef = -1;
-      for (int j = 0; j < SUBSEQUENCE_LEN; j++)
-      {
-        //std::cout << " --> j = " << j << "\n";
-        if (!subvector[j].has_value())
-        {
-          last_undef = j;
-        }
-        else
-        {
-          def_subvector.push_back(subvector[j].value());
-        }
-      }
-      if (last_undef != -1)
-      {
-        i += last_undef;
-        continue;
-      }
-      // + "." + std::to_string(i)
-      subsequences[hash_sequence(normalize(def_subvector))].insert(name);
-      count++;
-    }
+
+  if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
+      subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
+  } else {
+      subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
   }
 
   std::cout << "Finished parsing sequences\n";
