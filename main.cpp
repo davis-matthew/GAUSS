@@ -663,7 +663,7 @@ std::unordered_map<long long, std::unordered_set<std::string>> generate_subseque
     //std::cout << name << "\n";
     for (int i = 0; i < sequence.size() - (SUBSEQUENCE_LEN - 1); i++)
     {
-      SEQ subvector(sequence.begin() + i, sequence.being() + i + SUBSEQUENCE_LEN);
+      SEQ subvector(sequence.begin() + i, sequence.begin() + i + SUBSEQUENCE_LEN);
       DEF_SEQ def_subvector;
       int last_undef = -1;
       for (int j = 0; j < SUBSEQUENCE_LEN; j++)
@@ -685,7 +685,6 @@ std::unordered_map<long long, std::unordered_set<std::string>> generate_subseque
       }
       // + "." + std::to_string(i)
       subsequences[hash_sequence(normalize(def_subvector))].insert(name);
-      count++;
     }
   }
 
@@ -734,14 +733,16 @@ int main(int argc, char* argv[])
       raw_sequences.insert(ParseLine(line));
   }
 
-  int count = 0;
   std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
 
   if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
-      subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
+    std::cout << "Reading from file\n";
+    subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
   } else {
+    std::cout << "Generating subsequences\n";
       subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
   }
+
 
   std::cout << "Finished parsing sequences\n";
 

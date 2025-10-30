@@ -1,1 +1,2 @@
 https://github.com/OpenMD,/src/clusters/Icosahedron.cpp,int Icosahedron::np(int n)
+https://github.com/OpenMD,/src/clusters/Icosahedron.cpp,int Icosahedron::getNpoints(int n)
