@@ -536,12 +536,12 @@ std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_m
   std::unordered_map<std::string,SequenceTransform> matches;
   for (std::string name : possibilities)
   {
-    std::cout << "Checking " << name << " (" << fun_name << ")\n";
+    //std::cout << "Checking " << name << " (" << fun_name << ")\n";
     // TODO: Calling CloneModule seems very inefficient
     std::optional<SequenceTransform> st = FullMatch(dataset[name], llvm::CloneModule(*module), fun_name);
     if (st.has_value())
     {
-      std::cout << "Found match!\n";
+      //std::cout << "Found match!\n";
       matches[name] = st.value();
     }
   }
@@ -736,15 +736,15 @@ int main(int argc, char* argv[])
   std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
 
   if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
-    std::cout << "Reading from file\n";
+    //std::cout << "Reading from file\n";
     subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
   } else {
-    std::cout << "Generating subsequences\n";
+    //std::cout << "Generating subsequences\n";
       subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
   }
 
 
-  std::cout << "Finished parsing sequences\n";
+  //std::cout << "Finished parsing sequences\n";
 
   ProcessFile(raw_sequences, subsequences, GetFlag(argc, argv, "-f"));
 

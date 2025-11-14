@@ -226,14 +226,19 @@ def find_match_candidates(bitcode_path):
     if not bitcode_path:
         return []
     try:
-        result = subprocess.run(["./find_match_candidates", bitcode_path],
+        result = subprocess.run(["./main -s raw_sequences.csv -f ", bitcode_path],
                                 capture_output=True, text=True, check=True)
-        output = result.stdout.strip().splitlines()
-        #TODO: PARSE OUTPUT. I want just the OEIS sequences as a list of strings
+        
+        #sample.ll,np,A005901 (0,1/1,0)
+        #sample.ll,getNpoints,A005902 (0,1/1,0)
+
+        
+        
+        toReturn = list(map(lambda x: x.strip().split(',')[2], output.stdout.splitlines()))
 
         if DEBUG:
-            print(f"OEIS Matches: {'None' if output == [] else output}")
-        return output
+            print(f"OEIS Matches: {'None' if toReturn == [] else toReturn}")
+        return toReturn
     except subprocess.CalledProcessError:
         print(f"OEIS Matcher Crashed")
         return []
@@ -260,6 +265,13 @@ def process_repo(repo_url):
 
 #FIXME: add some way to detect repos we've already handled and not rerun search
 repo_urls = get_repo_urls()
+
+
+#from tree_sitter import Language
+#Language.build_library('build/my-languages.so', ['tree-sitter-cpp'])
+#CPP_LANGUAGE = Language('build/my-languages.so', 'cpp')
+
+#CPP_LANGUAGE = Language(tscpp.language(), 'cpp')
 
 CPP_LANGUAGE = Language(tscpp.language())
 parser = Parser(CPP_LANGUAGE)
