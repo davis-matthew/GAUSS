@@ -492,7 +492,7 @@ class SequenceTransform
 
   std::ostream & operator<<(std::ostream & Str, SequenceTransform const & st) { 
   // print something from v to str, e.g: Str << v.getX();
-  Str << "(" << st.offset << "," << st.num << "/" << st.den << "," << st.b << ")";
+  Str << "(" << st.offset << " " << st.num << "/" << st.den << " " << st.b << ")";
   return Str;
 }
 

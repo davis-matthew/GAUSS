@@ -226,15 +226,17 @@ def find_match_candidates(bitcode_path):
     if not bitcode_path:
         return []
     try:
-        result = subprocess.run(["./main -s raw_sequences.csv -f ", bitcode_path],
+        result = subprocess.run(["./main", "-s", "raw_sequences.csv", "-f", bitcode_path],
                                 capture_output=True, text=True, check=True)
         
         #sample.ll,np,A005901 (0,1/1,0)
         #sample.ll,getNpoints,A005902 (0,1/1,0)
 
         
+        toReturn = list(map(lambda x: x.strip().split(',')[2:], result.stdout.splitlines()))
         
-        toReturn = list(map(lambda x: x.strip().split(',')[2], output.stdout.splitlines()))
+        toReturn = [item for sublist in toReturn for item in sublist]
+        print("----".join(toReturn))
 
         if DEBUG:
             print(f"OEIS Matches: {'None' if toReturn == [] else toReturn}")
