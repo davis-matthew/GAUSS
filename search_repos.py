@@ -1,5 +1,3 @@
-import requests
-from bs4 import BeautifulSoup
 import os
 import subprocess
 from tqdm import tqdm
@@ -9,54 +7,29 @@ import tempfile
 import csv
 from tree_sitter import Language, Parser
 import tree_sitter_cpp as tscpp
+from multiprocessing import Manager
 
 REPO_FOLDER = 'repos'
+OUTPUT_FILE = 'found-sequences.csv'
+COMPLETED_REPO_LOG = 'completed-repos.txt'
 
-N_PROCESSES = 4
+N_PROCESSES = 16
 
 DEBUG = False
 
-def get_github_repos_by_tag(tag, max_pages=5):
-    base_url = "https://github.com"
-    search_url = f"{base_url}/topics/{tag}"
-    repo_links = []
-
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    if max_pages == -1:
-        max_pages = float('inf')
-
-    page = 1
-    while True:
-        url = f"{search_url}?page={page}"
-        response = requests.get(url, headers=headers)
-        if response.status_code != 200:
-            #print(f"Failed to fetch page {page}")
-            break
-
-        soup = BeautifulSoup(response.text, "html.parser")
-        repo_tags = soup.find_all("h3", class_="f3 color-fg-muted text-normal lh-condensed")
-
-        if not repo_tags:
-            break  # No more repos
-
-        for tag in repo_tags:
-            a_tags = tag.find_all("a")
-            if len(a_tags) == 2:
-                repo_path = a_tags[1]["href"]
-                repo_links.append(base_url + repo_path)
-
-        page += 1
-        if page > max_pages:
-            break
-
-    return repo_links
+MANAGER = Manager()
+MP_LOCK = MANAGER.Lock()
 
 def get_repo_urls():
-    #FIXME: read in list... search up tags... etc.
-    return ['https://github.com/OpenMD/OpenMD']
+    with open('filtered_hpc_repos.txt','r') as file:
+        lines = [line.strip() for line in file]
+
+    if not os.path.exists(COMPLETED_REPO_LOG):
+        return lines
+    
+    with open(COMPLETED_REPO_LOG, 'r') as present_results:
+        completed = [line.strip() for line in present_results]
+    return [url for url in lines if url not in completed]
 
 def clone_repo(repo_url):
     if DEBUG:
@@ -79,12 +52,13 @@ def clone_repo(repo_url):
         print("Repo already present")
     return clone_path
 
-def extract_int_to_int_functions(path):
+def extract_int_to_int_functions(path, parser):
     try:
         with open(path, 'r', encoding='utf-8', errors='ignore') as f:
             code = f.read()
     except Exception as e:
-        print(f"Error reading {path}: {e}")
+        if DEBUG:
+            print(f"Error reading {path}: {e}")
         return []
 
     tree = parser.parse(bytes(code, "utf8"))
@@ -174,22 +148,32 @@ def get_candidate_funcs(repo_path):
     if DEBUG:
         print("Searching for integer functions")
     files = []
+
+    #FIXME: submodules?
     def scan_dir(directory):
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    if entry.is_symlink():
+                        continue
+
                     if entry.is_file() and entry.name.endswith(('.c', '.cpp', '.h', '.hpp')):
                         files.append(entry.path)
                     elif entry.is_dir():
                         scan_dir(entry.path)
         except Exception as e:
-            print(f"Error scanning {directory}: {e}")
+            if DEBUG:
+                print(f"Error scanning {directory}: {e}")
 
     scan_dir(repo_path)
 
+    #FIXME: Add handling for other languages here?
+    CPP_LANGUAGE = Language(tscpp.language())
+    parser = Parser(CPP_LANGUAGE)
+
     funcs = []
     for file in tqdm(files, desc='Extracting int->int funcs', disable=not DEBUG):
-        for func_name, func_header, func_body in extract_int_to_int_functions(file):
+        for func_name, func_header, func_body in extract_int_to_int_functions(file, parser):
             funcs.append((file, func_name, func_header, func_body))
             if DEBUG:
                 print(f"Found int->int func: {file} : {func_header}")
@@ -231,18 +215,15 @@ def find_match_candidates(bitcode_path):
         
         #sample.ll,np,A005901 (0,1/1,0)
         #sample.ll,getNpoints,A005902 (0,1/1,0)
-
-        
-        toReturn = list(map(lambda x: x.strip().split(',')[2:], result.stdout.splitlines()))
-        
-        toReturn = [item for sublist in toReturn for item in sublist]
-        print("----".join(toReturn))
+        lines = [line for line in result.stdout.splitlines() if line.strip()]
+        toReturn = [item for line in lines for item in line.strip().split(',')[2:]]
 
         if DEBUG:
             print(f"OEIS Matches: {'None' if toReturn == [] else toReturn}")
         return toReturn
     except subprocess.CalledProcessError:
-        print(f"OEIS Matcher Crashed")
+        if DEBUG:
+            print(f"OEIS Matcher Crashed")
         return []
 
 def get_oeis_match_candidates(funcs):
@@ -260,38 +241,29 @@ def process_repo(repo_url):
     clone_path = clone_repo(repo_url)
     funcs = get_candidate_funcs(clone_path)
     for file_path, func_header, seq_names in get_oeis_match_candidates(funcs):
-        matches.append((repo_url, file_path, func_header, seq_names))
-    return matches
+        matches.append([repo_url, file_path, func_header, ';'.join(seq_names)])
+
+    with MP_LOCK:
+        with open(OUTPUT_FILE, 'a', encoding='utf-8', newline='') as output:
+            out = csv.writer(output)
+            for match in matches:
+                out.writerow(match)
+        with open(COMPLETED_REPO_LOG, 'a', encoding='utf-8') as output:
+            output.write(repo_url +"\n")
 
 ########################################################################
 
-#FIXME: add some way to detect repos we've already handled and not rerun search
+os.makedirs(REPO_FOLDER, exist_ok=True)
 repo_urls = get_repo_urls()
 
-
-#from tree_sitter import Language
-#Language.build_library('build/my-languages.so', ['tree-sitter-cpp'])
-#CPP_LANGUAGE = Language('build/my-languages.so', 'cpp')
-
-#CPP_LANGUAGE = Language(tscpp.language(), 'cpp')
-
-CPP_LANGUAGE = Language(tscpp.language())
-parser = Parser(CPP_LANGUAGE)
+if not os.path.exists(OUTPUT_FILE):
+    with open(OUTPUT_FILE,'w', encoding='utf-8') as output:
+        out = csv.writer(output)
+        out.writerow(['repo_url','file_path','function_header','matching_sequences'])
 
 if not DEBUG:
     with ProcessPoolExecutor(max_workers=N_PROCESSES) as executor:
-        matches = []
-        for repo_matches in list(tqdm(executor.map(process_repo, repo_urls), total=len(repo_urls))):
-            matches.extend(repo_matches)
+        list(tqdm(executor.map(process_repo, repo_urls), total=len(repo_urls)))
 else:
-    matches = []
     for url in repo_urls:
-        for repo_matches in process_repo(url):
-            matches.append(repo_matches)
-
-with open('found-sequences.csv','w', encoding='utf-8') as output:
-    out = csv.writer(output)
-    out.writerow(['repo_url','file_path','function_header','matching_sequences'])
-
-    for url, path, function_header, list_of_sequences in matches:
-        out.writerow([url, path, function_header, ';'.join(list_of_sequences)])
+        process_repo(url)
