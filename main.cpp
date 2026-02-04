@@ -53,6 +53,18 @@
 #include <optional>
 #include <unordered_set>
 #include <ranges>
+#include <vector>
+#include <cstdint>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <cstring>
+#include <cerrno>
+#include <iostream>
+#include <filesystem>
 
 #define OLL std::optional<long long>
 #define SEQ std::vector<OLL>
@@ -65,7 +77,6 @@
 
 using namespace llvm;
 using namespace llvm::orc;
-
 
 
 
@@ -94,59 +105,36 @@ bool HasFlag(int argc, char* argv[], const std::string& flag)
   return false;
 }
 
-std::pair<std::string, SEQ> ParseLine(std::string line)
-{
-    std::pair<std::string, SEQ> result;
-    size_t pos = line.find(',');
-    if (pos == std::string::npos) {
-        // No comma found; treat whole line as name
-        result.first = line;
-        return result;
+std::pair<std::string, SEQ> ParseLine(const std::string& line) {
+    SEQ seq;
+    auto comma = line.find(',');
+    if (comma == std::string::npos){
+        return { line, {} };
     }
-    result.first = line.substr(0, pos);
-    SEQ numbers;
-    size_t start = pos + 1;
-    while (start < line.size()) {
-        size_t next = line.find(',', start);
-        std::string token;
-        if (next == std::string::npos) {
-            token = line.substr(start);
-            start = line.size();
-        } else {
-            token = line.substr(start, next - start);
-            start = next + 1;
-        }
-        if (!token.empty())
-        {
-          try
-          {
-            numbers.push_back(std::stoll(token));
-          }
-          catch (std::out_of_range const& ex)
-          {
-              numbers.push_back(std::nullopt);
-          }
 
+    std::string name = line.substr(0, comma);
+    std::string rest = line.substr(comma + 1);
+
+    std::stringstream ss(rest);
+    std::string token;
+
+    while (std::getline(ss, token, ',')) {
+        if (token.empty()) {
+          continue;
+        }
+        char* end = nullptr;
+        long long v = std::strtoll(token.c_str(), &end, 10);
+        if (end == token.c_str()) {
+          seq.push_back(std::nullopt);
+        }
+        else {
+          seq.push_back(v);
         }
     }
-    result.second = numbers;
-    return result;
+    return { name, seq };
 }
 
-#include <vector>
-#include <cstdint>
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/types.h>
-#include <signal.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <cstring>
-#include <cerrno>
-#include <iostream>
-#include <filesystem>
-
-long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
+long long hash_sequence(DEF_SEQ &seq, long long seed = 0x9e3779b97f4a7c15) {
     long long hash = seed;
     for (long long x : seq) 
     {
@@ -154,14 +142,6 @@ long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     }
     return hash;
 }
-
-/*
-long long hash_sequence(DEF_SEQ seq)
-{
-  return std::accumulate(seq.begin(), seq.end(), 0, std::bit_xor<long long>());
-}
-*/
-
 
 DEF_SEQ normalize(DEF_SEQ seq)
 {
@@ -179,22 +159,25 @@ DEF_SEQ normalize(DEF_SEQ seq)
 //Returns index of match if found, otherwise -1
 int CheckMatch(SEQ target, DEF_SEQ subsequence)
 {
-  for (int i = 0; i < target.size(); i++)
-  {
-    bool found = true;
-    for (int j = 0; j < subsequence.size(); j++)
-    {
-      if (i+j >= target.size() || !target[i+j].has_value() || target[i+j].value() != subsequence[j])
-      {
-        found = false;
+  if (target.size() < subsequence.size()) {
+    return -1;
+  }
+
+  for(size_t i = 0; i + subsequence.size() <= target.size(); i++) {
+    bool match = true;
+    
+    for(size_t j = 0; j < subsequence.size(); j++) {
+      if (!target[i+j].has_value() || target[i+j].value() != subsequence[j]) {
+        match = false;
         break;
       }
     }
-    if (found)
-    {
-      return i;
+
+    if (match) {
+      return (int) i;
     }
   }
+
   return -1;
 }
 
