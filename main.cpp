@@ -134,7 +134,7 @@ std::pair<std::string, SEQ> ParseLine(const std::string& line) {
     return { name, seq };
 }
 
-long long hash_sequence(DEF_SEQ &seq, long long seed = 0x9e3779b97f4a7c15) {
+long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     long long hash = seed;
     for (long long x : seq) 
     {
