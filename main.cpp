@@ -53,30 +53,19 @@
 #include <optional>
 #include <unordered_set>
 #include <ranges>
-#include <vector>
-#include <cstdint>
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/types.h>
-#include <signal.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <cstring>
-#include <cerrno>
-#include <iostream>
-#include <filesystem>
 
 #define OLL std::optional<long long>
 #define SEQ std::vector<OLL>
 #define DEF_SEQ std::vector<long long>
 #define SUBSEQUENCE_LEN 6
-#define MIN_POSSIBLE_OFFSET 2
+#define MIN_INTERESTING 2
 #define TIMEOUT_MS 10000
 #define USE_TIMEOUT false
 #define HASHED_SEQUENCE_FILENAME "subsequence_map"
 
 using namespace llvm;
 using namespace llvm::orc;
+
 
 
 
@@ -105,34 +94,57 @@ bool HasFlag(int argc, char* argv[], const std::string& flag)
   return false;
 }
 
-std::pair<std::string, SEQ> ParseLine(const std::string& line) {
-    SEQ seq;
-    auto comma = line.find(',');
-    if (comma == std::string::npos){
-        return { line, {} };
+std::pair<std::string, SEQ> ParseLine(std::string line)
+{
+    std::pair<std::string, SEQ> result;
+    size_t pos = line.find(',');
+    if (pos == std::string::npos) {
+        // No comma found; treat whole line as name
+        result.first = line;
+        return result;
     }
-
-    std::string name = line.substr(0, comma);
-    std::string rest = line.substr(comma + 1);
-
-    std::stringstream ss(rest);
-    std::string token;
-
-    while (std::getline(ss, token, ',')) {
-        if (token.empty()) {
-          continue;
+    result.first = line.substr(0, pos);
+    SEQ numbers;
+    size_t start = pos + 1;
+    while (start < line.size()) {
+        size_t next = line.find(',', start);
+        std::string token;
+        if (next == std::string::npos) {
+            token = line.substr(start);
+            start = line.size();
+        } else {
+            token = line.substr(start, next - start);
+            start = next + 1;
         }
-        char* end = nullptr;
-        long long v = std::strtoll(token.c_str(), &end, 10);
-        if (end == token.c_str()) {
-          seq.push_back(std::nullopt);
-        }
-        else {
-          seq.push_back(v);
+        if (!token.empty())
+        {
+          try
+          {
+            numbers.push_back(std::stoll(token));
+          }
+          catch (std::out_of_range const& ex)
+          {
+              numbers.push_back(std::nullopt);
+          }
+
         }
     }
-    return { name, seq };
+    result.second = numbers;
+    return result;
 }
+
+#include <vector>
+#include <cstdint>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <cstring>
+#include <cerrno>
+#include <iostream>
+#include <filesystem>
 
 long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     long long hash = seed;
@@ -142,6 +154,14 @@ long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     }
     return hash;
 }
+
+/*
+long long hash_sequence(DEF_SEQ seq)
+{
+  return std::accumulate(seq.begin(), seq.end(), 0, std::bit_xor<long long>());
+}
+*/
+
 
 DEF_SEQ normalize(DEF_SEQ seq)
 {
@@ -157,27 +177,25 @@ DEF_SEQ normalize(DEF_SEQ seq)
 
 
 //Returns index of match if found, otherwise -1
+//TODO: why aren't we checking against the normalized sequence?
 int CheckMatch(SEQ target, DEF_SEQ subsequence)
 {
-  if (target.size() < subsequence.size()) {
-    return -1;
-  }
-
-  for(size_t i = 0; i + subsequence.size() <= target.size(); i++) {
-    bool match = true;
-    
-    for(size_t j = 0; j < subsequence.size(); j++) {
-      if (!target[i+j].has_value() || target[i+j].value() != subsequence[j]) {
-        match = false;
+  for (int i = 0; i < target.size(); i++)
+  {
+    bool found = true;
+    for (int j = 0; j < subsequence.size(); j++)
+    {
+      if (i+j >= target.size() || !target[i+j].has_value() || target[i+j].value() != subsequence[j])
+      {
+        found = false;
         break;
       }
     }
-
-    if (match) {
-      return (int) i;
+    if (found)
+    {
+      return i;
     }
   }
-
   return -1;
 }
 
@@ -480,10 +498,37 @@ class SequenceTransform
 }
 
 
+std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset = -1)
+{
+  if (max_offset == -1)
+  {
+    max_offset = std::min(left.size(), right.size());
+  }
+
+  int threshold = std::min(2 * SUBSEQUENCE_LEN, std::min((int)left.size(), (int)right.size()));
+  bool broke = false;
+  for (int offset = 0; offset < max_offset; offset++)
+  {
+    //Do twice, one for -, one for +
+
+    std::optional<SequenceTransform> pst = SequenceTransform::GetTransform(offset, left, right);
+    if (pst.has_value() && pst.value().Check(left, right, threshold))
+    {
+      return pst;
+    }
+    std::optional<SequenceTransform> nst = SequenceTransform::GetTransform(-offset, left, right);
+    if (nst.has_value() && nst.value().Check(left, right, threshold))
+    {
+      return nst;
+    }
+  }
+  return std::nullopt;
+}
+
 
 std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> module, std::string fun_name)
 {
-  if (target.size() <= MIN_POSSIBLE_OFFSET)
+  if (target.size() <= MIN_INTERESTING)
   {
     return std::nullopt;
   }
@@ -493,24 +538,7 @@ std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> m
   //results = from the function
   //target = from the OEIS
 
-  int threshold = std::min(2 * SUBSEQUENCE_LEN, (int)target.size());
-  bool broke = false;
-  for (int offset = 0; offset < std::max(len - threshold,MIN_POSSIBLE_OFFSET); offset++)
-  {
-    //Do twice, one for -, one for +
-
-    std::optional<SequenceTransform> pst = SequenceTransform::GetTransform(offset, results, target);
-    if (pst.has_value() && pst.value().Check(results, target, threshold))
-    {
-      return pst;
-    }
-    std::optional<SequenceTransform> nst = SequenceTransform::GetTransform(-offset, results, target);
-    if (nst.has_value() && nst.value().Check(results, target, threshold))
-    {
-      return nst;
-    }
-  }
-  return std::nullopt;
+  return FindMatch(results, target, std::max(len - std::min(2 * SUBSEQUENCE_LEN, (int)target.size()),MIN_INTERESTING));
 }
 
 
@@ -676,6 +704,31 @@ std::unordered_map<long long, std::unordered_set<std::string>> generate_subseque
   return subsequences;
 }
 
+
+#include <fstream>
+// other includes...
+
+void DumpClasses(const std::string &filename, std::unordered_map<std::string, std::unordered_set<std::string>> eq_classes) 
+{
+    std::ofstream out(filename);
+    if (!out) {
+        throw std::runtime_error("Failed to open output file");
+    }
+
+    for (const auto& [representative, eq_class] : eq_classes) 
+    {
+        out << representative;
+        for (const auto& seq : eq_class) 
+        {
+            out << "," << seq;
+        }
+        out << "\n";
+    }
+}
+
+
+
+
 int main(int argc, char* argv[])
 {
   /*
@@ -701,11 +754,7 @@ int main(int argc, char* argv[])
     std::cout << "Must provide sequences with -s";
     return 1;
   }
-  if (!HasFlag(argc, argv, "-f"))
-  {
-    std::cout << "Must provide file with -f";
-    return 1;
-  }
+
 
   char *seq_filename = GetFlag(argc, argv, "-s");
 
@@ -727,9 +776,113 @@ int main(int argc, char* argv[])
   }
 
 
+
+  if (HasFlag(argc, argv, "-f"))
+  {
+    ProcessFile(raw_sequences, subsequences, GetFlag(argc, argv, "-f"));
+  }
+  else if (HasFlag(argc, argv, "-e"))
+  {
+    std::unordered_map<std::string, std::unordered_set<std::string>> eq_classes;
+    eq_classes.insert({"BAD", {}});
+
+    std::cout << "Size of subsequences map: " << subsequences.size() << "\n";
+    int nn = 0;
+
+
+
+    for (const auto& [name, sequence] : raw_sequences) 
+    {
+      if (nn > 0 && nn % 1000 == 0)
+      {
+        std::cout << "Processed " << nn << " hashes\n";
+        //break;
+      }
+      //SEQ subvector(sequence.begin(), sequence.begin() + SUBSEQUENCE_LEN);
+      DEF_SEQ def_subseq;
+      int i = 0;
+      while (def_subseq.size() < SUBSEQUENCE_LEN && i < sequence.size())
+      {
+        if (sequence[i].has_value())
+        {
+          def_subseq.push_back(sequence[i].value());
+        }
+        else
+        {
+          def_subseq.clear();
+        }
+        i++;
+      }
+
+      if (def_subseq.size() < SUBSEQUENCE_LEN)
+      {
+        eq_classes["BAD"].insert(name);
+      }
+      else
+      {
+        std::unordered_set<std::string> matches = subsequences[hash_sequence(normalize(def_subseq))];
+        bool found = false;
+        for (std::string m : matches)
+        {
+          if (eq_classes.count(m) && FindMatch(raw_sequences[name], raw_sequences[m]))
+          {
+              found = true;
+              eq_classes[m].insert(name);
+              break;
+          }
+        }
+        if (!found)
+        {
+          eq_classes[name].insert(name);
+        }
+      }
+      nn++;
+    }
+
+/*
+    for (const auto &[key, set] : subsequences)
+    {
+      eq_classes.insert({key, {}});
+      if (nn > 0 && nn % 1000 == 0)
+      {
+        std::cout << "Processed " << nn << " hashes\n";
+        //break;
+      }
+      for (const auto& seq : set) {
+        bool found = false;
+        for (const auto& [candidate, cl] : eq_classes[key])
+        {
+          //std::cout << "Comparing " << seq << " and " << candidate << "\n";
+          if (FindMatch(raw_sequences[seq], raw_sequences[candidate]))
+          {
+            //std::cout << "Found\n";
+            eq_classes[key][candidate].insert(seq);
+            found = true;
+            break;
+          }
+        }
+        if (!found)
+        {
+          //std::cout << "Adding new class\n";
+          eq_classes[key].insert({seq, {seq}});
+        }
+      }
+      nn += 1;
+    }
+*/
+    std::cout << "Writing classes\n";
+    DumpClasses(GetFlag(argc, argv, "-e"), eq_classes);
+  }
+  else
+  {
+    std::cout << "No valid flags provided.\n";
+    return 1;
+  }
+  
+
   //std::cout << "Finished parsing sequences\n";
 
-  ProcessFile(raw_sequences, subsequences, GetFlag(argc, argv, "-f"));
+  
 
   /*
   std::cout << "raw sequences size: " << raw_sequences.size() << "\n";

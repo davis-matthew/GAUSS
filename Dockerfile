@@ -1,7 +1,7 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt update
+RUN apt update -y
 RUN apt install -y file git cmake ninja-build python3 python-is-python3 python3-pip zlib1g-dev libtinfo-dev libxml2-dev vim clang golang-go
 
 RUN apt install -y python3-requests python3-bs4 python3-tqdm
