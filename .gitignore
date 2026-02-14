@@ -1,2 +1,3 @@
 repos/
 raw_sequences.csv
+.env
