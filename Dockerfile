@@ -12,7 +12,7 @@ RUN git clone https://github.com/llvm/llvm-project
 WORKDIR /root/llvm-project
 RUN git checkout llvmorg-21.1.0
 RUN cmake -S llvm -B build -G Ninja -DLLVM_ENABLE_PROJECTS=clang -DCMAKE_BUILD_TYPE=Debug
-RUN ninja -j 8 -C build
+RUN ninja -j 16 -C build
 #Because of docker limitations, Ninja build of LLVM may be memory constrained
 #Number of threads can be increased if there is excess memory
 
@@ -50,10 +50,13 @@ RUN mv clang++ b_clang++ ; ln -s /root/go/bin/gclang++ clang++
 RUN mv gcc b_gcc ; ln -s /root/go/bin/gclang gcc
 RUN mv g++ b_g++ ; ln -s /root/go/bin/gclang++ g++
 
+WORKDIR /root
 
-COPY ./env /root/.config/mini-swe-agent/.env
+COPY ./.env /root/.config/mini-swe-agent/.env
 COPY mini.yaml /root/.local/share/pipx/venvs/mini-swe-agent/lib/python3.12/site-packages/minisweagent/config/mini.yaml
 COPY default.yaml /root/.local/share/pipx/venvs/mini-swe-agent/lib/python3.12/site-packages/minisweagent/config/default.yaml
+
+
 
 #/root/.local/bin/mini -t "https://github.com/OpenMD/OpenMD" --yolo --exit-immediately
 
