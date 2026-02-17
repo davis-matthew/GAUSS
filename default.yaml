@@ -30,8 +30,8 @@ agent:
     1. Clone the relevant repository from GitHub
     2. Follow the build directions included in the repository. If the directions allow for parallel building, use -j 8 or the equivalent (8 threads) to speed up the build.
     3. If an error occurs, debug the error by reading the error message and modifying the environment to fix the problem
-    4. Once building has finished, copy any generated binaries to /root/generated_bins. You can find the generated binaries by reading the build output and looking for files with executable permissions that were modified during the build process.
-    4. Declare that you have finished by issuing the following command: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
+    4. Once building has finished, copy any generated binaries to /root/generated_bins. You can find the generated binaries by reading the build output and looking for files with executable permissions that were modified during the build process. Make sure to copy only any executables, and not any directory structure.
+    5. Declare that you have finished by issuing the following command: `echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT`.
        Do not combine it with any other command. <important>After this command, you cannot continue working on this task.</important>
 
     ## Important Rules
