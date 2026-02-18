@@ -213,7 +213,7 @@ std::unordered_set<std::string> FilterMatches(std::unordered_map<std::string, SE
 }
 
 
-bool TimeoutCall(long long input, long long (*FP)(long long), long long& output) {
+bool TimeoutCall(long long input, long long (*FP)(long long), long long& output, bool hasThis = false) {
     int fd[2];
     if (pipe(fd) != 0) {
         std::cerr << "pipe() failed\n";
@@ -228,7 +228,15 @@ bool TimeoutCall(long long input, long long (*FP)(long long), long long& output)
     if (pid == 0) {
         // Child
         close(fd[0]);
-        long long val = FP(input);
+        if (hasThis)
+        {
+          long long val = FP(NULL, input);
+        }
+        else
+        {
+          long long val = FP(input);
+        }
+
         write(fd[1], &val, sizeof(val));
         close(fd[1]);
         _exit(0);
@@ -261,7 +269,7 @@ bool TimeoutCall(long long input, long long (*FP)(long long), long long& output)
 static ExitOnError ExitOnErr;
 
 //If start and length are 0, then all returned entries are valid
-static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, long long start = 0, long long length = 0)
+static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
 {
   // Create a ResourceTracker to track JIT'd memory allocated to our
   // anonymous expression -- that way we can free it after executing.
@@ -290,7 +298,15 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
 
   // Get the symbol's address and cast it to the right type (takes no
   // arguments, returns a double) so we can call it as a native function.
-  long long (*FP)(long long) = IRFunc.toPtr<long long (*)(long long)>();
+  if (hasThis)
+  {
+    long long (*FP)(void*, long long) = IRFunc.toPtr<long long (*)(void*, long long)>();
+  }
+  else
+  {
+      long long (*FP)(long long) = IRFunc.toPtr<long long (*)(long long)>();
+  }
+  
   //fprintf(stderr, "Evaluated to %f\n", FP());
 
   SEQ outputs;
@@ -299,6 +315,7 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
   {
     outputs.push_back(FP(input));
   }*/
+
 
   if (start == 0 && length == 0)
   {
@@ -310,9 +327,16 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
       long long val;
       if (!USE_TIMEOUT)
       {
-        outputs[i - starting_point] = FP(i);
+        if (hasThis)
+        {
+          outputs[i - starting_point] = FP(NULL, i);
+        }
+        else
+        {
+          outputs[i - starting_point] = FP(i);
+        }
       }
-      else if (TimeoutCall(i, FP, val))
+      else if (TimeoutCall(i, FP, val, hasThis))
       {
         outputs[i - starting_point] = val;
       }
@@ -566,14 +590,21 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
   LLVMContext lcx;
 
   SMDiagnostic err;
+
+
+
+
   std::unique_ptr<Module> module = parseIRFile(filename, err, lcx);
 
   for (llvm::Function &fun : *module)
   {
+    std::cout << "Processing function " << fun.getName().str() << " ( " <<  fun.size() << " blocks )\n";
+
     FunctionType* ft = fun.getFunctionType();
     Type* retType = ft->getReturnType();
     int argCount = 0;
-    if (retType->isIntegerTy() && retType->getIntegerBitWidth() != 1 && fun.getName().str() != "main")
+    // Returns a non-boolean integer and has at least one basic block
+    if (retType->isIntegerTy() && retType->getIntegerBitWidth() != 1 && fun.size() > 0) //fun.getName().str() != "main"
     {
       /*bool hasMemoryAccess = false;
       for (const auto &BB : fun) {
@@ -592,6 +623,10 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
         {
           argCount++;
         }
+        else if (arg.getName() == "this")
+        {
+          //Ignore this parameter and pass null pointer in RunFunction
+        }
         else
         {
           argCount = -1;
@@ -601,11 +636,13 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
 
       if (argCount == 1)
       {
+        std::cout << "---> INTERESTING CASE\n";
         DEF_SEQ inputs(SUBSEQUENCE_LEN);
         std::iota(inputs.begin(), inputs.end(), 0);
 
         SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str());
-        //All the entries must have a value by assumption on RunFunction :)
+        std::cout << "finished running\n";
+        // All the entries must have a value by assumption on RunFunction :)
         DEF_SEQ defined_values;
         for (OLL v : values)
         {
@@ -772,13 +809,15 @@ int main(int argc, char* argv[])
     subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
   } else {
     //std::cout << "Generating subsequences\n";
-      subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
+    subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
   }
-
-
 
   if (HasFlag(argc, argv, "-f"))
   {
+    if (!std::filesystem::exists(GetFlag(argc, argv, "-f"))) {
+      std::cout << "Invalid file provided to -f\n";
+      return 1;
+    }
     ProcessFile(raw_sequences, subsequences, GetFlag(argc, argv, "-f"));
   }
   else if (HasFlag(argc, argv, "-e"))
@@ -839,37 +878,38 @@ int main(int argc, char* argv[])
       nn++;
     }
 
-/*
-    for (const auto &[key, set] : subsequences)
-    {
-      eq_classes.insert({key, {}});
-      if (nn > 0 && nn % 1000 == 0)
-      {
-        std::cout << "Processed " << nn << " hashes\n";
-        //break;
-      }
-      for (const auto& seq : set) {
-        bool found = false;
-        for (const auto& [candidate, cl] : eq_classes[key])
+    /*
+
+        for (const auto &[key, set] : subsequences)
         {
-          //std::cout << "Comparing " << seq << " and " << candidate << "\n";
-          if (FindMatch(raw_sequences[seq], raw_sequences[candidate]))
+          eq_classes.insert({key, {}});
+          if (nn > 0 && nn % 1000 == 0)
           {
-            //std::cout << "Found\n";
-            eq_classes[key][candidate].insert(seq);
-            found = true;
-            break;
+            std::cout << "Processed " << nn << " hashes\n";
+            //break;
           }
+          for (const auto& seq : set) {
+            bool found = false;
+            for (const auto& [candidate, cl] : eq_classes[key])
+            {
+              //std::cout << "Comparing " << seq << " and " << candidate << "\n";
+              if (FindMatch(raw_sequences[seq], raw_sequences[candidate]))
+              {
+                //std::cout << "Found\n";
+                eq_classes[key][candidate].insert(seq);
+                found = true;
+                break;
+              }
+            }
+            if (!found)
+            {
+              //std::cout << "Adding new class\n";
+              eq_classes[key].insert({seq, {seq}});
+            }
+          }
+          nn += 1;
         }
-        if (!found)
-        {
-          //std::cout << "Adding new class\n";
-          eq_classes[key].insert({seq, {seq}});
-        }
-      }
-      nn += 1;
-    }
-*/
+    */
     std::cout << "Writing classes\n";
     DumpClasses(GetFlag(argc, argv, "-e"), eq_classes);
   }
