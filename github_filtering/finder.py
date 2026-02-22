@@ -6,6 +6,7 @@ import csv
 import requests
 
 my_token = None
+
 def search_repos(
     topic,
     languages=None,
@@ -94,13 +95,20 @@ if __name__ == "__main__":
               "computational-physics",
               "computational-chemistry",
               "hpc",
-              "physics-simulation"
+              "physics-simulation",
+              "geometry",
+              "simulation",
+              "statistics",
+              "mathematics",
+              "algebra",
+              "linear-algebra"
               ]
     
 
     filename = "repos.csv"
     repos = []
     address_set = set()
+    done_topics = set()
 
     #Initialize the set of things already found
     with open(filename, mode="r", newline="", encoding="utf-8") as f:
@@ -109,25 +117,30 @@ if __name__ == "__main__":
             # Assuming rows are (name, address, stars)
             if not row:
                 continue
-            name, addr, stars = row[0], row[1], int(row[2])
-            repos.append((name, addr, stars))
-            address_set.add(addr)
+            name, topic, address, stars = row[0], row[1], row[2], int(row[3])
+            repos.append((name, topic, address, stars))
+            address_set.add(address)
+            done_topics.add(topic)
+            
 
-    print(address_set)
+    print(f"Done topics: {[t for t in done_topics]}")
 
 
     for topic in topics:
-        print(f"Running {topic}")
+        if topic in done_topics:
+            continue
+        print(f"Running {topic} ...")
         found = search_repos(topic, ["C", "C++"], 50, token=my_token)
-        print(found)
+        #print(found)
 
         #Make sure we aren't writing duplicates
-        found_filtered = [t for t in found if t[1] not in address_set]
+        found_filtered = [v for v in found if v[2] not in address_set]
         address_set |= {v[2] for v in found}
 
         repos += found_filtered
 
-
         with open(filename, mode="a", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
             writer.writerows(found_filtered)
+        
+        print(f"--> Found {len(found)} repos, {len(found) - len(found_filtered)} were duplicates")
