@@ -86,23 +86,43 @@ def search_repos(
 # Example usage
 if __name__ == "__main__":
     
-    topics = ["scientific-computing", 
-              "bioinformatics",
-              "genomics",
-              "chemistry",
-              "molecular-dynamics",
-              "computational-biology",
-              "computational-physics",
-              "computational-chemistry",
-              "hpc",
-              "physics-simulation",
-              "geometry",
-              "simulation",
-              "statistics",
-              "mathematics",
-              "algebra",
-              "linear-algebra"
-              ]
+    topics =[   "astronomy",
+                "computational-physics",
+                "geometry",
+                "linear-algebra",
+                "molecular-dynamics",
+                "geophysics",
+                "physics-simulation",
+                "hpc",
+                "computational-chemistry",
+                "monte-carlo",
+                "distributed-computing",
+                "numerical-analysis",
+                "algebra",
+                "multithreading",
+                "computational-biology",
+                "chemistry",
+                "finite-element-method",
+                "simulation",
+                "high-performance-computing",
+                "astronomy",
+                "parallel-computing",
+                "cuda-programming",
+                "cluster-computing",
+                "computational-fluid-dynamics",
+                "statistics",
+                "mpi",
+                "genomics",
+                "gpu-programming",
+                "differential-equations",
+                "bioinformatics",
+                "climate-modeling",
+                "data-assimilation",
+                "scientific-computing",
+                "mathematics",
+                "heterogenous-computing",
+                "openmp"
+    ]
     
 
     filename = "repos.csv"
@@ -127,9 +147,10 @@ if __name__ == "__main__":
 
 
     for topic in topics:
-        if topic in done_topics:
-            continue
         print(f"Running {topic} ...")
+        if topic in done_topics:
+            print("Already done")
+            continue
         found = search_repos(topic, ["C", "C++"], 50, token=my_token)
         #print(found)
 
