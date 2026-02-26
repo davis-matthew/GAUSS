@@ -52,7 +52,23 @@
 #include <string>
 #include <optional>
 #include <unordered_set>
+#include <unordered_map>
 #include <ranges>
+#include <vector>
+#include <cstdint>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sys/types.h>
+#include <signal.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <cstring>
+#include <cerrno>
+#include <iostream>
+#include <filesystem>
+#include <fstream>
+
+#include "config.h"
 
 #define OLL std::optional<long long>
 #define SEQ std::vector<OLL>
@@ -66,33 +82,116 @@
 using namespace llvm;
 using namespace llvm::orc;
 
+/*class CandidateFunction {
+  std::string func_name;
+  bool isClassMemberFunction;
+  long long (*FP)(long long) = nullptr;
+  long long (*FP_memberfunc)(void*, long long) = nullptr;
 
+  CandidateFunction(){
 
-
-//Not safe: assumes HasFlag returned true and that there is an argument after the flag of interest
-char* GetFlag(int argc, char* argv[], const std::string &flag)
-{
-  for (int i = 1; i < argc-1; i++)
-  {
-    if (flag.compare(argv[i]) == 0)
-    {
-      return argv[i+1];
-    }
   }
-  return 0;
-}
-
-bool HasFlag(int argc, char* argv[], const std::string& flag)
-{
-  for (int i = 1; i < argc; i++)
-  {
-    if (flag.compare(argv[i]) == 0)
-    {
-      return true;
+  OLL call(long long i){
+    if(isClassMemberFunction) {
+      assert(FP_memberfunc);
+      return FP_memberfunc(nullptr, i);
     }
+    assert(FP);
+    return FP(i);
   }
-  return false;
-}
+
+  // bool timeoutCall()
+
+  //If start and length are 0, then all returned entries are valid
+  SEQ execute(long long start = 0, long long length = 0) {
+    // Create a ResourceTracker to track JIT'd memory allocated to our
+    // anonymous expression -- that way we can free it after executing.
+
+    auto LLJIT = ExitOnErr(LLJITBuilder().create());
+    module->setDataLayout(LLJIT->getDataLayout());
+    auto TSM = llvm::orc::ThreadSafeModule(std::move(module), std::make_unique<llvm::LLVMContext>());
+    ExitOnErr(LLJIT->addIRModule(std::move(TSM)));
+    auto IRFunc = ExitOnErr(LLJIT->lookup(func_name));
+
+
+
+    // Have to do this each time because we need the JIT pointer
+    if(isClassMemberFunction) {
+      FP_memberfunc = IRFunc.toPtr<long long (*)(void*, long long)>();
+    }
+    else {
+      FP = IRFunc.toPtr<long long (*)(long long)>();
+    }
+
+    SEQ outputs;
+    // TODO: Should start at 0 or 1?
+    // for (long long input = 0; input < SUBSEQUENCE_LEN; input++)
+    // {
+    //   outputs.push_back(FP(input));
+    // }
+
+    if (start == 0 && length == 0)
+    {
+      outputs = SEQ(SUBSEQUENCE_LEN);
+      int starting_point = 0;
+      int i = 0;
+      while (i - starting_point < SUBSEQUENCE_LEN)
+      {
+        long long val;
+        if (!USE_TIMEOUT)
+        {
+          outputs[i - starting_point] = call(i);
+        }
+        // else if (TimeoutCall(i, FP, val))
+        // {
+        //   outputs[i - starting_point] = val;
+        // }
+        else
+        {
+          std::cout << "timed out (hashing): " << fun_name << "(" << i << ")\n";
+          starting_point = i + 1;
+        }
+        i++;
+      }
+    }
+    else
+    {
+      for (long long i = start; i < length; i++)
+      {
+        long long val;
+        if (!USE_TIMEOUT)
+        {
+          outputs.push_back(FP(i));
+        }
+        // else if (TimeoutCall(i, FP, val))
+        // {
+        //   outputs.push_back(val);
+        // }
+        else
+        {
+          std::cout << "timed out (regular): " << fun_name << "(" << i << ")\n";
+          outputs.push_back(std::nullopt);
+        }
+      }
+    }
+    return outputs;
+  }
+};
+
+std::unordered_map<std::string, CandidateFunction> funcs = std::unordered_map<std::string, CandidateFunction>();
+*/
+
+
+// OLL call(long long (*FP_memberfunc)(void*, long long), long long (*FP)(long long), bool hasThis){
+//   if(hasThis) {
+//     assert(FP_memberfunc);
+//     return FP_memberfunc(nullptr, i);
+//   }
+//   assert(FP);
+//   return FP(i);
+// }
+
+
 
 std::pair<std::string, SEQ> ParseLine(std::string line)
 {
@@ -132,19 +231,6 @@ std::pair<std::string, SEQ> ParseLine(std::string line)
     result.second = numbers;
     return result;
 }
-
-#include <vector>
-#include <cstdint>
-#include <unistd.h>
-#include <sys/wait.h>
-#include <sys/types.h>
-#include <signal.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <cstring>
-#include <cerrno>
-#include <iostream>
-#include <filesystem>
 
 long long hash_sequence(DEF_SEQ seq, long long seed = 0x9e3779b97f4a7c15) {
     long long hash = seed;
@@ -212,61 +298,60 @@ std::unordered_set<std::string> FilterMatches(std::unordered_map<std::string, SE
   return matches;
 }
 
+static ExitOnError ExitOnErr;
 
 bool TimeoutCall(long long input, long long (*FP)(long long), long long& output, bool hasThis = false) {
-    int fd[2];
-    if (pipe(fd) != 0) {
-        std::cerr << "pipe() failed\n";
-        return false;
-    }
-    pid_t pid = fork();
-    if (pid < 0) {
-        std::cerr << "fork() failed\n";
-        return false;
-    }
+    // int fd[2];
+    // if (pipe(fd) != 0) {
+    //     std::cerr << "pipe() failed\n";
+    //     return false;
+    // }
+    // pid_t pid = fork();
+    // if (pid < 0) {
+    //     std::cerr << "fork() failed\n";
+    //     return false;
+    // }
 
-    if (pid == 0) {
-        // Child
-        close(fd[0]);
-        if (hasThis)
-        {
-          long long val = FP(NULL, input);
-        }
-        else
-        {
-          long long val = FP(input);
-        }
+    // if (pid == 0) {
+    //     // Child
+    //     close(fd[0]);
+    //     if (hasThis)
+    //     {
+    //       //TODO
+    //       // long long val = FP_memberfunc(NULL, input);
+    //     }
+    //     else
+    //     {
+    //       long long val = FP(input);
+    //     }
 
-        write(fd[1], &val, sizeof(val));
-        close(fd[1]);
-        _exit(0);
-    } else {
-        // Parent
-        close(fd[1]);
-        struct pollfd pfd;
-        pfd.fd = fd[0];
-        pfd.events = POLLIN;
-        int ret = poll(&pfd, 1, TIMEOUT_MS);
-        if (ret == 1 && (pfd.revents & POLLIN)) {
-            // Value ready
-            ssize_t n = read(fd[0], &output, sizeof(output));
-            close(fd[0]);
-            int status;
-            waitpid(pid, &status, 0); // Clean up child
-            return n == sizeof(output);
-        } else {
-            // Timeout or error
-            kill(pid, SIGKILL);
-            waitpid(pid, nullptr, 0); // Cleanup zombie
-            close(fd[0]);
-            return false;
-        }
-    }
+    //     write(fd[1], &val, sizeof(val));
+    //     close(fd[1]);
+    //     _exit(0);
+    // } else {
+    //     // Parent
+    //     close(fd[1]);
+    //     struct pollfd pfd;
+    //     pfd.fd = fd[0];
+    //     pfd.events = POLLIN;
+    //     int ret = poll(&pfd, 1, TIMEOUT_MS);
+    //     if (ret == 1 && (pfd.revents & POLLIN)) {
+    //         // Value ready
+    //         ssize_t n = read(fd[0], &output, sizeof(output));
+    //         close(fd[0]);
+    //         int status;
+    //         waitpid(pid, &status, 0); // Clean up child
+    //         return n == sizeof(output);
+    //     } else {
+    //         // Timeout or error
+    //         kill(pid, SIGKILL);
+    //         waitpid(pid, nullptr, 0); // Cleanup zombie
+    //         close(fd[0]);
+    //         return false;
+    //     }
+    // }
+    return false;
 }
-
-
-
-static ExitOnError ExitOnErr;
 
 //If start and length are 0, then all returned entries are valid
 static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
@@ -298,15 +383,16 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
 
   // Get the symbol's address and cast it to the right type (takes no
   // arguments, returns a double) so we can call it as a native function.
+  long long (*FP_memberfunc)(void*, long long) = nullptr;
+  long long (*FP)(long long) = nullptr;
   if (hasThis)
   {
-    long long (*FP)(void*, long long) = IRFunc.toPtr<long long (*)(void*, long long)>();
+    FP_memberfunc = IRFunc.toPtr<long long (*)(void*, long long)>();
   }
   else
   {
-      long long (*FP)(long long) = IRFunc.toPtr<long long (*)(long long)>();
+    FP = IRFunc.toPtr<long long (*)(long long)>();
   }
-  
   //fprintf(stderr, "Evaluated to %f\n", FP());
 
   SEQ outputs;
@@ -329,7 +415,7 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
       {
         if (hasThis)
         {
-          outputs[i - starting_point] = FP(NULL, i);
+          outputs[i - starting_point] = FP_memberfunc(nullptr, i);
         }
         else
         {
@@ -355,7 +441,12 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
       long long val;
       if (!USE_TIMEOUT)
       {
-        outputs.push_back(FP(i));
+        if(hasThis){
+          outputs.push_back(FP_memberfunc(nullptr, i));
+        }
+        else{
+          outputs.push_back(FP(i));
+        }
       }
       else if (TimeoutCall(i, FP, val))
       {
@@ -550,14 +641,14 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
 }
 
 
-std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> module, std::string fun_name)
+std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> module, std::string fun_name, bool hasThis)
 {
   if (target.size() <= MIN_INTERESTING)
   {
     return std::nullopt;
   }
   int len = std::min(4 * SUBSEQUENCE_LEN, (int)target.size());
-  SEQ results = RunFunction(std::move(module), fun_name, 0, len);
+  SEQ results = RunFunction(std::move(module), fun_name, 0, len, hasThis);
 
   //results = from the function
   //target = from the OEIS
@@ -566,14 +657,14 @@ std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> m
 }
 
 
-std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, std::unordered_set<std::string> possibilities, std::unique_ptr<Module> module, std::string fun_name)
+std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, std::unordered_set<std::string> possibilities, std::unique_ptr<Module> module, std::string fun_name, bool hasThis)
 {
   std::unordered_map<std::string,SequenceTransform> matches;
   for (std::string name : possibilities)
   {
     //std::cout << "Checking " << name << " (" << fun_name << ")\n";
     // TODO: Calling CloneModule seems very inefficient
-    std::optional<SequenceTransform> st = FullMatch(dataset[name], llvm::CloneModule(*module), fun_name);
+    std::optional<SequenceTransform> st = FullMatch(dataset[name], llvm::CloneModule(*module), fun_name, hasThis);
     if (st.has_value())
     {
       //std::cout << "Found match!\n";
@@ -583,90 +674,107 @@ std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_m
   return matches;
 }
 
+bool isValidCandidateFunction(const llvm::Function* F) {
+    using namespace llvm;
+
+    if (!F)
+        return false;
+
+    FunctionType* FT = F->getFunctionType();
+
+    // ---- Check return type ----
+    Type* retTy = FT->getReturnType();
+    if (!retTy->isIntegerTy())
+        return false;
+
+    // Exclude boolean return (i1)
+    if (retTy->isIntegerTy(1))
+        return false;
+
+    unsigned numParams = FT->getNumParams();
+
+    // ---- Case 1: free function with one integer parameter ----
+    if (numParams == 1) {
+        Type* p0 = FT->getParamType(0);
+        if (p0->isIntegerTy() && !p0->isIntegerTy(1))
+            return true;
+        return false;
+    }
+
+    // ---- Case 2: member function with (ptr, int) ----
+    if (numParams == 2) {
+        Type* p0 = FT->getParamType(0);
+        Type* p1 = FT->getParamType(1);
+
+        bool firstIsPtr = p0->isPointerTy();
+        bool secondIsInt = p1->isIntegerTy() && !p1->isIntegerTy(1);
+
+        if (!firstIsPtr || !secondIsInt){
+          return false;
+        }
+
+        // Now confirm it's REALLY a member function by checking mangling
+        StringRef name = F->getName();
+
+        // Itanium ABI nested-name pattern: _ZN <stuff> E <args>
+        // Starts with _ZN and contains an E before the parameter types.
+        if (name.starts_with("_ZN")) {
+            // Find the 'E' that ends the nested name
+            size_t epos = name.find('E', 3);
+            if (epos != StringRef::npos) {
+                // If we found it, this is a class member function
+                return true;
+            }
+        }
+ 
+        return false;
+    }
+
+    // Anything else is invalid
+    return false;
+}
+
 void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unordered_map<long long, std::unordered_set<std::string>>& subsequences, std::string filename)
 {
-  //char *filename = GetFlag(argc, argv, "-f");
-
   LLVMContext lcx;
 
   SMDiagnostic err;
-
-
-
-
   std::unique_ptr<Module> module = parseIRFile(filename, err, lcx);
 
   for (llvm::Function &fun : *module)
   {
-    std::cout << "Processing function " << fun.getName().str() << " ( " <<  fun.size() << " blocks )\n";
-
-    FunctionType* ft = fun.getFunctionType();
-    Type* retType = ft->getReturnType();
-    int argCount = 0;
-    // Returns a non-boolean integer and has at least one basic block
-    if (retType->isIntegerTy() && retType->getIntegerBitWidth() != 1 && fun.size() > 0) //fun.getName().str() != "main"
+    if (isValidCandidateFunction(&fun))
     {
-      /*bool hasMemoryAccess = false;
-      for (const auto &BB : fun) {
-          for (const auto &I : BB) {
-              if (I.mayReadOrWriteMemory()) {
-                  hasMemoryAccess = true;
-                  break;
-              }
-          }
-          if (hasMemoryAccess) break;
-      }*/
+      DEF_SEQ inputs(SUBSEQUENCE_LEN);
+      std::iota(inputs.begin(), inputs.end(), 0);
 
-      for (llvm::Argument& arg : fun.args())
+      bool hasThis = fun.getFunctionType()->getNumParams() > 1;
+
+      SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str(),0,0, hasThis);
+      //All the entries must have a value by assumption on RunFunction :)
+      DEF_SEQ defined_values;
+      for (OLL v : values)
       {
-        if (arg.getType()->isIntegerTy() && retType->getIntegerBitWidth() != 1)
-        {
-          argCount++;
-        }
-        else if (arg.getName() == "this")
-        {
-          //Ignore this parameter and pass null pointer in RunFunction
-        }
-        else
-        {
-          argCount = -1;
-          break;
-        }
+
+        assert(v.has_value());
+        defined_values.push_back(v.value());
       }
 
-      if (argCount == 1)
+      //values = RunFunction(llvm::CloneModule(*module), fun.getName().str(), inputs);
+
+      std::unordered_set<std::string> matches = subsequences[hash_sequence(normalize(defined_values))];
+      std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
+      std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, filtered_matches, llvm::CloneModule(*module), fun.getName().str(), hasThis);
+
+
+      if (full_matches.size() >= 1)
       {
-        std::cout << "---> INTERESTING CASE\n";
-        DEF_SEQ inputs(SUBSEQUENCE_LEN);
-        std::iota(inputs.begin(), inputs.end(), 0);
-
-        SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str());
-        std::cout << "finished running\n";
-        // All the entries must have a value by assumption on RunFunction :)
-        DEF_SEQ defined_values;
-        for (OLL v : values)
+        std::cout << filename << "," << fun.getName().str();
+        for (auto& [name, transform] : full_matches)
         {
-
-          assert(v.has_value());
-          defined_values.push_back(v.value());
+          std::cout << "," << name << " " << transform;
         }
-
-        //values = RunFunction(llvm::CloneModule(*module), fun.getName().str(), inputs);
-
-        std::unordered_set<std::string> matches = subsequences[hash_sequence(normalize(defined_values))];
-        std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
-        std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, filtered_matches, llvm::CloneModule(*module), fun.getName().str());
-
-
-        if (full_matches.size() >= 1)
-        {
-          std::cout << filename << "," << fun.getName().str();
-          for (auto& [name, transform] : full_matches)
-          {
-            std::cout << "," << name << " " << transform;
-          }
-          std::cout << "\n";
-        }
+        std::cout << "\n";
       }
     }
   }
@@ -741,9 +849,12 @@ std::unordered_map<long long, std::unordered_set<std::string>> generate_subseque
   return subsequences;
 }
 
-
-#include <fstream>
 // other includes...
+void initializeLLVM() {
+  llvm::InitializeNativeTarget();
+  llvm::InitializeNativeTargetAsmPrinter();
+  llvm::InitializeNativeTargetAsmParser();
+}
 
 void DumpClasses(const std::string &filename, std::unordered_map<std::string, std::unordered_set<std::string>> eq_classes) 
 {
@@ -763,72 +874,29 @@ void DumpClasses(const std::string &filename, std::unordered_map<std::string, st
     }
 }
 
+std::unordered_map<long long, std::unordered_set<std::string>> importOrCreateSubsequenceMap(std::unordered_map<std::string, SEQ> &raw_sequences){
+  if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
+    return deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
+  } 
+  return generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
+}
 
-
-
-int main(int argc, char* argv[])
-{
-  /*
-  DEF_SEQ my_seq = {0, 1, 4, 9, 16, 25};
-  DEF_SEQ norm = normalize(my_seq);
-
-  for (long long l : norm)
-  {
-    std::cout << "   " << l << "\n";
-  }
-
-  std::cout << "hash = " << hash_sequence(norm) << "\n";
-  return 0;
-  */
-
-
-  llvm::InitializeNativeTarget();
-  llvm::InitializeNativeTargetAsmPrinter();
-  llvm::InitializeNativeTargetAsmParser();
-
-  if (!HasFlag(argc, argv, "-s"))
-  {
-    std::cout << "Must provide sequences with -s";
-    return 1;
-  }
-
-
-  char *seq_filename = GetFlag(argc, argv, "-s");
-
+std::unordered_map<std::string, SEQ> importRawSequences(std::string seq_filename) {
   std::ifstream infile(seq_filename);
   std::string line;
   std::unordered_map<std::string, SEQ> raw_sequences;
   while (std::getline(infile, line)) {
       raw_sequences.insert(ParseLine(line));
   }
+  return raw_sequences;
+}
 
-  std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
-
-  if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
-    //std::cout << "Reading from file\n";
-    subsequences = deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
-  } else {
-    //std::cout << "Generating subsequences\n";
-    subsequences = generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
-  }
-
-  if (HasFlag(argc, argv, "-f"))
-  {
-    if (!std::filesystem::exists(GetFlag(argc, argv, "-f"))) {
-      std::cout << "Invalid file provided to -f\n";
-      return 1;
-    }
-    ProcessFile(raw_sequences, subsequences, GetFlag(argc, argv, "-f"));
-  }
-  else if (HasFlag(argc, argv, "-e"))
-  {
+void generateEquivalenceClasses(std::unordered_map<std::string, SEQ>& raw_sequences, std::unordered_map<long long, std::unordered_set<std::string>>& subsequences, std::string output_file){
     std::unordered_map<std::string, std::unordered_set<std::string>> eq_classes;
     eq_classes.insert({"BAD", {}});
 
     std::cout << "Size of subsequences map: " << subsequences.size() << "\n";
     int nn = 0;
-
-
 
     for (const auto& [name, sequence] : raw_sequences) 
     {
@@ -877,68 +945,37 @@ int main(int argc, char* argv[])
       }
       nn++;
     }
-
-    /*
-
-        for (const auto &[key, set] : subsequences)
-        {
-          eq_classes.insert({key, {}});
-          if (nn > 0 && nn % 1000 == 0)
-          {
-            std::cout << "Processed " << nn << " hashes\n";
-            //break;
-          }
-          for (const auto& seq : set) {
-            bool found = false;
-            for (const auto& [candidate, cl] : eq_classes[key])
-            {
-              //std::cout << "Comparing " << seq << " and " << candidate << "\n";
-              if (FindMatch(raw_sequences[seq], raw_sequences[candidate]))
-              {
-                //std::cout << "Found\n";
-                eq_classes[key][candidate].insert(seq);
-                found = true;
-                break;
-              }
-            }
-            if (!found)
-            {
-              //std::cout << "Adding new class\n";
-              eq_classes[key].insert({seq, {seq}});
-            }
-          }
-          nn += 1;
-        }
-    */
     std::cout << "Writing classes\n";
-    DumpClasses(GetFlag(argc, argv, "-e"), eq_classes);
+    DumpClasses(output_file, eq_classes);
+}
+
+int main(int argc, char* argv[])
+{
+  initializeLLVM();
+
+  std::optional<std::string> seq_filename_opt = getFlagValue(argc, argv, "-s");
+  if (!seq_filename_opt)
+  {
+    std::cout << "Must provide sequences with -s";
+    return 1;
+  }
+  std::unordered_map<std::string, SEQ> raw_sequences = importRawSequences(seq_filename_opt.value());
+
+  std::unordered_map<long long, std::unordered_set<std::string>> subsequences = importOrCreateSubsequenceMap(raw_sequences);
+
+  std::optional<std::string> ir_filepath = getFlagValue(argc, argv, "-f");
+  std::optional<std::string> eq_class_filepath = getFlagValue(argc, argv, "-e");
+  if (ir_filepath)
+  {
+    ProcessFile(raw_sequences, subsequences, ir_filepath.value());
+  }
+  else if (eq_class_filepath)
+  {
+    generateEquivalenceClasses(raw_sequences, subsequences, eq_class_filepath.value());
   }
   else
   {
     std::cout << "No valid flags provided.\n";
     return 1;
-  }
-  
-
-  //std::cout << "Finished parsing sequences\n";
-
-  
-
-  /*
-  std::cout << "raw sequences size: " << raw_sequences.size() << "\n";
-  std::cout << "subsequences count: " << count << "\n";
-  std::cout << "map size: " << subsequences.size() << "\n";
-  std::cout << "average collisions: " << count/subsequences.size() << "\n";
-
-  for (int i = -100; i < 100; i++)
-  {
-    std::cout << i << "  :  " << subsequences[i].size() << "\n";
-  }
-  
-
-  return 0;
-  */
-
-  // if (!hasFlag ...)
-  
+  }  
 }
