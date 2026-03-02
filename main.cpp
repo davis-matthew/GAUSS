@@ -74,6 +74,7 @@
 #define SEQ std::vector<OLL>
 #define DEF_SEQ std::vector<long long>
 #define SUBSEQUENCE_LEN 6
+#define MAX_NEGATIVE_OFFSET 6
 #define MIN_INTERESTING 2
 #define TIMEOUT_MS 10000
 #define USE_TIMEOUT false
@@ -191,7 +192,18 @@ std::unordered_map<std::string, CandidateFunction> funcs = std::unordered_map<st
 //   return FP(i);
 // }
 
-
+void printSeq(SEQ s){
+  std::cout << "[";
+  for(auto i : s){
+    if(i.has_value()){
+      std::cout << i.value() << ", ";
+    }
+    else{
+      std::cout << "null, ";
+    }
+  }
+  std::cout << "\b\b]";
+}
 
 std::pair<std::string, SEQ> ParseLine(std::string line)
 {
@@ -261,95 +273,61 @@ DEF_SEQ normalize(DEF_SEQ seq)
   return seq;
 }
 
-
-//Returns index of match if found, otherwise -1
-//TODO: why aren't we checking against the normalized sequence?
-int CheckMatch(SEQ target, DEF_SEQ subsequence)
-{
-  for (int i = 0; i < target.size(); i++)
-  {
-    bool found = true;
-    for (int j = 0; j < subsequence.size(); j++)
-    {
-      if (i+j >= target.size() || !target[i+j].has_value() || target[i+j].value() != subsequence[j])
-      {
-        found = false;
-        break;
-      }
-    }
-    if (found)
-    {
-      return i;
-    }
-  }
-  return -1;
-}
-
-std::unordered_set<std::string> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, std::unordered_set<std::string> possibilities, DEF_SEQ seq)
-{
-  std::unordered_set<std::string> matches;
-  for (std::string name : possibilities)
-  {
-    if (CheckMatch(dataset[name], seq) != -1)
-    {
-      matches.insert(name);
-    }
-  }
-  return matches;
-}
-
 static ExitOnError ExitOnErr;
 
-bool TimeoutCall(long long input, long long (*FP)(long long), long long& output, bool hasThis = false) {
-    // int fd[2];
-    // if (pipe(fd) != 0) {
-    //     std::cerr << "pipe() failed\n";
-    //     return false;
-    // }
-    // pid_t pid = fork();
-    // if (pid < 0) {
-    //     std::cerr << "fork() failed\n";
-    //     return false;
-    // }
+bool TimeoutCall(long long input, long long (*FP)(long long), long long (*FP_memberfunc)(void*, long long), long long& output, bool hasThis = false) {
+    int fd[2];
+    if (pipe(fd) != 0) {
+        std::cerr << "pipe() failed\n";
+        return false;
+    }
+    pid_t pid = fork();
+    if (pid < 0) {
+        std::cerr << "fork() failed\n";
+        return false;
+    }
 
-    // if (pid == 0) {
-    //     // Child
-    //     close(fd[0]);
-    //     if (hasThis)
-    //     {
-    //       //TODO
-    //       // long long val = FP_memberfunc(NULL, input);
-    //     }
-    //     else
-    //     {
-    //       long long val = FP(input);
-    //     }
+    if (pid == 0) 
+    {
+      long long val;
+      // Child
+      close(fd[0]);
+      if (hasThis)
+      {
+        val = FP_memberfunc(nullptr, input);
+      }
+      else
+      {
+        val = FP(input);
+      }
 
-    //     write(fd[1], &val, sizeof(val));
-    //     close(fd[1]);
-    //     _exit(0);
-    // } else {
-    //     // Parent
-    //     close(fd[1]);
-    //     struct pollfd pfd;
-    //     pfd.fd = fd[0];
-    //     pfd.events = POLLIN;
-    //     int ret = poll(&pfd, 1, TIMEOUT_MS);
-    //     if (ret == 1 && (pfd.revents & POLLIN)) {
-    //         // Value ready
-    //         ssize_t n = read(fd[0], &output, sizeof(output));
-    //         close(fd[0]);
-    //         int status;
-    //         waitpid(pid, &status, 0); // Clean up child
-    //         return n == sizeof(output);
-    //     } else {
-    //         // Timeout or error
-    //         kill(pid, SIGKILL);
-    //         waitpid(pid, nullptr, 0); // Cleanup zombie
-    //         close(fd[0]);
-    //         return false;
-    //     }
-    // }
+      write(fd[1], &val, sizeof(val));
+      close(fd[1]);
+      _exit(0);
+    } 
+    else 
+    {
+        // Parent
+        close(fd[1]);
+        struct pollfd pfd;
+        pfd.fd = fd[0];
+        pfd.events = POLLIN;
+        int ret = poll(&pfd, 1, TIMEOUT_MS);
+        if (ret == 1 && (pfd.revents & POLLIN)) {
+            // Value ready
+            ssize_t n = read(fd[0], &output, sizeof(output));
+            close(fd[0]);
+            int status;
+            waitpid(pid, &status, 0); // Clean up child
+            return n == sizeof(output);
+        } else {
+            // Timeout or error
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0); // Cleanup zombie
+            close(fd[0]);
+            return false;
+        }
+    }
     return false;
 }
 
@@ -422,7 +400,7 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
           outputs[i - starting_point] = FP(i);
         }
       }
-      else if (TimeoutCall(i, FP, val, hasThis))
+      else if (TimeoutCall(i, FP, FP_memberfunc, val, hasThis))
       {
         outputs[i - starting_point] = val;
       }
@@ -448,7 +426,7 @@ static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, lon
           outputs.push_back(FP(i));
         }
       }
-      else if (TimeoutCall(i, FP, val))
+      else if (TimeoutCall(i, FP, FP_memberfunc, val, hasThis))
       {
         outputs.push_back(val);
       }
@@ -500,62 +478,56 @@ class SequenceTransform
 
 
       //Calculates the transform from the first two elements
-      static std::optional<SequenceTransform> GetTransform(int offset, SEQ results, SEQ target)
+      static std::optional<SequenceTransform> GetTransform(int offset, SEQ left, SEQ right)
       {
-        if (offset >= 0)
+        //Search for negative offsets in reverse
+        if (offset < 0)
         {
-          int firstIndex = 0;
-          while (firstIndex < results.size() && firstIndex + offset < target.size() && (!results[firstIndex].has_value() || !target[offset + firstIndex].has_value())) { firstIndex++; }
-          int secondIndex = firstIndex + 1;
-          while (secondIndex < results.size() && secondIndex + offset < target.size() && (!results[secondIndex].has_value() || !target[offset + secondIndex].has_value())) { secondIndex++; }
-          if (secondIndex >= results.size() || secondIndex + offset >= target.size())
-          {
-            return std::nullopt;
-          }
-
-          while(secondIndex < results.size() && secondIndex + offset < target.size() && (!results[secondIndex].has_value() || !target[offset + secondIndex].has_value()) && results[secondIndex].value() == results[firstIndex].value() && target[secondIndex + offset].value() == target[firstIndex + offset].value() ) { secondIndex++; }
-          if (secondIndex >= results.size() || secondIndex + offset >= target.size()) // both 0
-          {
-            return SequenceTransform(offset, results[firstIndex].value(), target[firstIndex + offset].value());
-          }
-          //No hope of the sequences matching
-          else if (results[secondIndex] == results[firstIndex] || target[secondIndex + offset] == target[firstIndex + offset])
-          {
-            return std::nullopt;
-          }
-
-
-          //std::cout << "positive offset: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
-
-          return SequenceTransform(offset, results[firstIndex].value(), results[secondIndex].value(), target[offset+firstIndex].value(), target[offset + secondIndex].value());
+          
+          return GetTransform(-offset, right, left);
         }
-        else
+
+
+        int firstIndex = 0;
+        //Find first defined value in left and right with the appropriate offset
+        while (firstIndex < left.size() && firstIndex + offset < right.size() && (!left[firstIndex].has_value() || !right[offset + firstIndex].has_value())) { firstIndex++; }
+        int secondIndex = firstIndex + 1;
+        //Find the next defined value
+        while (secondIndex < left.size() && secondIndex + offset < right.size() && (!left[secondIndex].has_value() || !right[offset + secondIndex].has_value())) { secondIndex++; }
+        //If firstIndex was out of bounds, secondIndex is too
+        if (secondIndex >= left.size() || secondIndex + offset >= right.size())
         {
-          int abo = -offset;
-          int firstIndex = 0;
-          while (firstIndex + abo < results.size() && firstIndex < target.size() && (!results[firstIndex + abo].has_value() || !target[firstIndex].has_value())) { firstIndex++; }
-          int secondIndex = firstIndex + 1;
-          while (secondIndex + abo < results.size() && secondIndex < target.size() && (!results[secondIndex + abo].has_value() || !target[secondIndex].has_value())) { secondIndex++; }
-
-          if (secondIndex + abo >= results.size() || secondIndex >= target.size())
-          {
-            return std::nullopt;
-          }
-
-          while(secondIndex + abo < results.size() && secondIndex < target.size() && (!results[secondIndex+abo].has_value() || !target[secondIndex].has_value()) && results[secondIndex+abo].value() == results[firstIndex+abo].value() && target[secondIndex].value() == target[firstIndex].value() ) { secondIndex++; }
-          if (secondIndex + abo >= results.size() || secondIndex >= target.size()) // both 0
-          {
-            return SequenceTransform(offset, results[firstIndex + abo].value(), target[firstIndex].value());
-          }
-          //No hope of the sequences matching
-          else if (results[secondIndex + abo] == results[firstIndex + abo] || target[secondIndex] == target[firstIndex])
-          {
-            return std::nullopt;
-          }
-
-          //std::cout << "negative offset: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
-          return SequenceTransform(offset, results[firstIndex+ abo].value(), results[secondIndex+abo].value(), target[firstIndex].value(), target[secondIndex].value());
+          std::cout << "Not enough defined values for offset " << offset << "\n";
+          return std::nullopt;
         }
+
+        std::cout << "initial: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
+
+        //Make sure that secondIndex points to a different value than firstIndex in both sequences
+        while ( secondIndex < left.size() && 
+                secondIndex + offset < right.size() && 
+                ((!left[secondIndex].has_value() || !right[offset + secondIndex].has_value()) ||
+                left[secondIndex].value() == left[firstIndex].value() ||
+                right[secondIndex + offset].value() == right[firstIndex + offset].value())) 
+        { secondIndex++; }
+        
+        std::cout << "after: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
+
+        if (secondIndex >= left.size() || secondIndex + offset >= right.size()) // both 0
+        {
+          return SequenceTransform(offset, left[firstIndex].value(), right[firstIndex + offset].value());
+        }
+        //No hope of the sequences matching
+        else if (left[secondIndex] == left[firstIndex] || right[secondIndex + offset] == right[firstIndex + offset])
+        {
+          return std::nullopt;
+        }
+
+
+        //std::cout << "positive offset: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
+
+        return SequenceTransform(offset, left[firstIndex].value(), left[secondIndex].value(), right[offset+firstIndex].value(), right[offset + secondIndex].value());
+      
       }
 
       bool Check(SEQ results, SEQ target, int threshold)
@@ -615,6 +587,7 @@ class SequenceTransform
 
 std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset = -1)
 {
+  
   if (max_offset == -1)
   {
     max_offset = std::min(left.size(), right.size());
@@ -622,18 +595,30 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
 
   int threshold = std::min(2 * SUBSEQUENCE_LEN, std::min((int)left.size(), (int)right.size()));
   bool broke = false;
-  for (int offset = 0; offset < max_offset; offset++)
+
+  std::optional<SequenceTransform> zst = SequenceTransform::GetTransform(0, left, right);
+
+  //std::cout << "offset = " << 0 << ": zst = " << zst.value_or(SequenceTransform()) << "\n";
+  if (zst.has_value() && zst.value().Check(left, right, threshold))
+  {
+    std::cout << "0: " << zst.value() << "\n";
+    return zst;
+  }
+
+  for (int offset = 1; offset < max_offset; offset++)
   {
     //Do twice, one for -, one for +
 
     std::optional<SequenceTransform> pst = SequenceTransform::GetTransform(offset, left, right);
     if (pst.has_value() && pst.value().Check(left, right, threshold))
     {
+      std::cout << offset << ": " << pst.value() << "\n";
       return pst;
     }
     std::optional<SequenceTransform> nst = SequenceTransform::GetTransform(-offset, left, right);
     if (nst.has_value() && nst.value().Check(left, right, threshold))
     {
+      std::cout << offset << ": " << nst.value() << "\n";
       return nst;
     }
   }
@@ -641,34 +626,38 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
 }
 
 
-std::optional<SequenceTransform> FullMatch(SEQ target, std::unique_ptr<Module> module, std::string fun_name, bool hasThis)
-{
-  if (target.size() <= MIN_INTERESTING)
-  {
-    return std::nullopt;
-  }
-  int len = std::min(4 * SUBSEQUENCE_LEN, (int)target.size());
-  SEQ results = RunFunction(std::move(module), fun_name, 0, len, hasThis);
-
-  //results = from the function
-  //target = from the OEIS
-
-  return FindMatch(results, target, std::max(len - std::min(2 * SUBSEQUENCE_LEN, (int)target.size()),MIN_INTERESTING));
-}
-
-
 std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, std::unordered_set<std::string> possibilities, std::unique_ptr<Module> module, std::string fun_name, bool hasThis)
 {
   std::unordered_map<std::string,SequenceTransform> matches;
+
+  int len = 4 * SUBSEQUENCE_LEN;
+
+  SEQ func_values = RunFunction(std::move(llvm::CloneModule(*module)), fun_name, 0, len, hasThis);
   for (std::string name : possibilities)
   {
-    //std::cout << "Checking " << name << " (" << fun_name << ")\n";
-    // TODO: Calling CloneModule seems very inefficient
-    std::optional<SequenceTransform> st = FullMatch(dataset[name], llvm::CloneModule(*module), fun_name, hasThis);
-    if (st.has_value())
+    if (name=="A000217" || name=="A161680")
     {
-      //std::cout << "Found match!\n";
-      matches[name] = st.value();
+      std::cout << "On " << name << ": ";
+      printSeq(dataset[name]);
+      std::cout << "\n";
+      printSeq(func_values);
+      std::cout << "\n";
+    }
+
+    // TODO: Calling CloneModule seems very inefficient
+    if (dataset[name].size() <= MIN_INTERESTING)
+    {
+      std::cout << "Not interesting enough!\n";
+    }
+    //TODO: remove this manual filter
+    else if (name=="A000217" || name=="A161680")
+    {
+      std::optional<SequenceTransform> st = FindMatch(func_values, dataset[name], std::max(len - std::min(2 * SUBSEQUENCE_LEN, (int)dataset[name].size()),MIN_INTERESTING));
+      if (st.has_value())
+      {
+        std::cout << "Found match!\n";
+        matches[name] = st.value();
+      }
     }
   }
   return matches;
@@ -734,6 +723,39 @@ bool isValidCandidateFunction(const llvm::Function* F) {
     return false;
 }
 
+
+std::unordered_set<std::string> FindHashCandidates(SEQ values, std::unordered_map<long long, std::unordered_set<std::string>>& subsequences)
+{
+  std::unordered_set<std::string> results;
+  for (int i = 0; i < values.size() - SUBSEQUENCE_LEN; i++)
+  {
+    DEF_SEQ defined_values;
+    bool has_undef = false;
+    for (int j = 0; j < SUBSEQUENCE_LEN; j++)
+    {
+      if (!values[i+j].has_value())
+      {
+        has_undef = true;
+        i += j;
+        break;
+      }
+      else
+      {
+        defined_values.push_back(values[i+j].value());
+      }
+    }
+    if (!has_undef)
+    {
+      long long hash = hash_sequence(normalize(defined_values));
+      results.insert(subsequences[hash].begin(), subsequences[hash].end());
+    }
+  }
+  return results;
+}
+
+
+
+
 void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unordered_map<long long, std::unordered_set<std::string>>& subsequences, std::string filename)
 {
   LLVMContext lcx;
@@ -745,26 +767,26 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
   {
     if (isValidCandidateFunction(&fun))
     {
+      std::cout << fun.getName().str() << "\n";
       DEF_SEQ inputs(SUBSEQUENCE_LEN);
       std::iota(inputs.begin(), inputs.end(), 0);
 
       bool hasThis = fun.getFunctionType()->getNumParams() > 1;
 
-      SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str(),0,0, hasThis);
-      //All the entries must have a value by assumption on RunFunction :)
-      DEF_SEQ defined_values;
-      for (OLL v : values)
-      {
+      SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str(),0,SUBSEQUENCE_LEN + MAX_NEGATIVE_OFFSET, hasThis);
 
-        assert(v.has_value());
-        defined_values.push_back(v.value());
-      }
+      
 
       //values = RunFunction(llvm::CloneModule(*module), fun.getName().str(), inputs);
 
-      std::unordered_set<std::string> matches = subsequences[hash_sequence(normalize(defined_values))];
-      std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
-      std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, filtered_matches, llvm::CloneModule(*module), fun.getName().str(), hasThis);
+      //std::cout << hash_sequence(normalize(defined_values)) << "\n";
+      std::unordered_set<std::string> matches = FindHashCandidates(values, subsequences);
+      std::cout << "Matches: " << matches.size() << "\n";
+      //std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
+      std::cout << "Filtered Matches: " << matches.size() << "\n";
+      std::cout << "A000217? : " << matches.count("A000217") << "\n";
+      std::cout << "A161680? : " << matches.count("A161680") << "\n";
+      std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, matches, llvm::CloneModule(*module), fun.getName().str(), hasThis);
 
 
       if (full_matches.size() >= 1)
@@ -927,6 +949,7 @@ void generateEquivalenceClasses(std::unordered_map<std::string, SEQ>& raw_sequen
       }
       else
       {
+        std::cout << hash_sequence(normalize(def_subseq)) << "\n";
         std::unordered_set<std::string> matches = subsequences[hash_sequence(normalize(def_subseq))];
         bool found = false;
         for (std::string m : matches)
