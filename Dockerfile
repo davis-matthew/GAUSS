@@ -28,6 +28,7 @@ RUN ninja -j 16 -C build
 
 WORKDIR /root
 COPY main.cpp ./main.cpp
+COPY config.h ./config.h
 COPY Makefile ./Makefile
 COPY search_repos.py ./search_repos.py
 COPY raw_sequences.csv ./raw_sequences.csv

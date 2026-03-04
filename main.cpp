@@ -483,8 +483,13 @@ class SequenceTransform
         //Search for negative offsets in reverse
         if (offset < 0)
         {
-          
-          return GetTransform(-offset, right, left);
+          std::optional<SequenceTransform> res =  GetTransform(-offset, right, left);
+          //Flip the offset back again before returning
+          if (res.has_value())
+          {
+            res->offset = offset;
+          }
+          return res;
         }
 
 
@@ -497,11 +502,11 @@ class SequenceTransform
         //If firstIndex was out of bounds, secondIndex is too
         if (secondIndex >= left.size() || secondIndex + offset >= right.size())
         {
-          std::cout << "Not enough defined values for offset " << offset << "\n";
+          //std::cout << "Not enough defined values for offset " << offset << "\n";
           return std::nullopt;
         }
 
-        std::cout << "initial: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
+        //std::cout << "initial: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
 
         //Make sure that secondIndex points to a different value than firstIndex in both sequences
         while ( secondIndex < left.size() && 
@@ -511,7 +516,7 @@ class SequenceTransform
                 right[secondIndex + offset].value() == right[firstIndex + offset].value())) 
         { secondIndex++; }
         
-        std::cout << "after: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
+        //std::cout << "after: firstIndex = " << firstIndex << "    secondIndex = " << secondIndex << "\n";
 
         if (secondIndex >= left.size() || secondIndex + offset >= right.size()) // both 0
         {
@@ -542,8 +547,7 @@ class SequenceTransform
           {
             if (i >= results.size() || (offset+i) >= target.size())
             {
-              //std::cout << "bad case 1\n";
-              return false;
+              break;
             }
             else if (!results[i].has_value() || !target[offset+i].has_value())
             {
@@ -560,7 +564,7 @@ class SequenceTransform
           {
             if ((abo + i) >= results.size() || i >= target.size())
             {
-              return false;
+              break;
             }
             else if (!results[abo+i].has_value() || !target[i].has_value())
             {
@@ -601,7 +605,7 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
   //std::cout << "offset = " << 0 << ": zst = " << zst.value_or(SequenceTransform()) << "\n";
   if (zst.has_value() && zst.value().Check(left, right, threshold))
   {
-    std::cout << "0: " << zst.value() << "\n";
+    //std::cout << "0: " << zst.value() << "\n";
     return zst;
   }
 
@@ -612,13 +616,13 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
     std::optional<SequenceTransform> pst = SequenceTransform::GetTransform(offset, left, right);
     if (pst.has_value() && pst.value().Check(left, right, threshold))
     {
-      std::cout << offset << ": " << pst.value() << "\n";
+      //std::cout << offset << ": " << pst.value() << "\n";
       return pst;
     }
     std::optional<SequenceTransform> nst = SequenceTransform::GetTransform(-offset, left, right);
     if (nst.has_value() && nst.value().Check(left, right, threshold))
     {
-      std::cout << offset << ": " << nst.value() << "\n";
+      //std::cout << offset << ": " << nst.value() << "\n";
       return nst;
     }
   }
@@ -635,6 +639,7 @@ std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_m
   SEQ func_values = RunFunction(std::move(llvm::CloneModule(*module)), fun_name, 0, len, hasThis);
   for (std::string name : possibilities)
   {
+    /*
     if (name=="A000217" || name=="A161680")
     {
       std::cout << "On " << name << ": ";
@@ -643,19 +648,19 @@ std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_m
       printSeq(func_values);
       std::cout << "\n";
     }
+    */
 
-    // TODO: Calling CloneModule seems very inefficient
     if (dataset[name].size() <= MIN_INTERESTING)
     {
       std::cout << "Not interesting enough!\n";
     }
     //TODO: remove this manual filter
-    else if (name=="A000217" || name=="A161680")
+    else //if (name=="A000217" || name=="A161680")
     {
       std::optional<SequenceTransform> st = FindMatch(func_values, dataset[name], std::max(len - std::min(2 * SUBSEQUENCE_LEN, (int)dataset[name].size()),MIN_INTERESTING));
       if (st.has_value())
       {
-        std::cout << "Found match!\n";
+        //std::cout << "Found match!\n";
         matches[name] = st.value();
       }
     }
@@ -784,8 +789,8 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
       std::cout << "Matches: " << matches.size() << "\n";
       //std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
       std::cout << "Filtered Matches: " << matches.size() << "\n";
-      std::cout << "A000217? : " << matches.count("A000217") << "\n";
-      std::cout << "A161680? : " << matches.count("A161680") << "\n";
+      //std::cout << "A000217? : " << matches.count("A000217") << "\n";
+      //std::cout << "A161680? : " << matches.count("A161680") << "\n";
       std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, matches, llvm::CloneModule(*module), fun.getName().str(), hasThis);
 
 
