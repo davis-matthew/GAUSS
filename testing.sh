@@ -80,7 +80,7 @@ for fname in "${ALL_FUNCS[@]}"; do
     IFS=',' read -ra seqs <<< "$raw"
     for seq in "${seqs[@]}"; do
         seq="${seq// /}"   # strip whitespace
-        if echo "$OUTPUT" | grep -q "${fname}.*${seq}"; then
+        if grep -q "${fname}.*${seq}" <<< "$OUTPUT"; then
             pass "$fname matches $seq"
         else
             fail "$fname did not match $seq"

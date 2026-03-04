@@ -263,7 +263,8 @@ long long hash_sequence(DEF_SEQ seq)
 
 DEF_SEQ normalize(DEF_SEQ seq)
 {
-  long long min = std::accumulate(seq.begin(), seq.end(), 0, [](long long x, long long y) { return std::min(x, y); });
+  assert(!seq.empty()); // Must have seq[0] to do the accumulate
+  long long min = std::accumulate(seq.begin() + 1, seq.end(), seq[0], [](long long x, long long y) { return std::min(x, y); });
   std::transform(seq.begin(), seq.end(), seq.begin(), [min](long long x) { return x - min; });
   long long gcd = std::accumulate(seq.begin(), seq.end(), 0, [](long long x, long long y) { return std::gcd(x, y); });
   if (gcd != 0)
@@ -839,7 +840,7 @@ std::unordered_map<long long, std::unordered_set<std::string>> deserialize_subse
     return result;
 }
 
-std::unordered_map<long long, std::unordered_set<std::string>> generate_subsequence_map(const std::string& filename, std::unordered_map<std::string, SEQ> &raw_sequences){
+std::unordered_map<long long, std::unordered_set<std::string>> generate_subsequence_map(std::unordered_map<std::string, SEQ> &raw_sequences){
   std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
   for (auto& [name, sequence] : raw_sequences)
   {
@@ -871,7 +872,7 @@ std::unordered_map<long long, std::unordered_set<std::string>> generate_subseque
     }
   }
 
-  serialize_subsequence_map(subsequences,filename);
+  //serialize_subsequence_map(subsequences,filename);
 
   return subsequences;
 }
@@ -905,7 +906,7 @@ std::unordered_map<long long, std::unordered_set<std::string>> importOrCreateSub
   if (std::filesystem::exists(HASHED_SEQUENCE_FILENAME)) {
     return deserialize_subsequence_map(HASHED_SEQUENCE_FILENAME);
   } 
-  return generate_subsequence_map(HASHED_SEQUENCE_FILENAME, raw_sequences);
+  return generate_subsequence_map(/*HASHED_SEQUENCE_FILENAME, */raw_sequences);
 }
 
 std::unordered_map<std::string, SEQ> importRawSequences(std::string seq_filename) {
@@ -989,7 +990,8 @@ int main(int argc, char* argv[])
   }
   std::unordered_map<std::string, SEQ> raw_sequences = importRawSequences(seq_filename_opt.value());
 
-  std::unordered_map<long long, std::unordered_set<std::string>> subsequences = importOrCreateSubsequenceMap(raw_sequences);
+  //Temporarily removed serializing
+  std::unordered_map<long long, std::unordered_set<std::string>> subsequences = generate_subsequence_map(raw_sequences);
 
   std::optional<std::string> ir_filepath = getFlagValue(argc, argv, "-f");
   std::optional<std::string> eq_class_filepath = getFlagValue(argc, argv, "-e");
