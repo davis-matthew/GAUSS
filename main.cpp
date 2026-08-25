@@ -30,8 +30,6 @@
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
-#include "llvm/IR/Module.h"
-#include "llvm/Pass.h"
 #include "llvm/Support/TargetSelect.h"
 #include <llvm/Transforms/Utils/Cloning.h>
 
@@ -64,9 +62,7 @@
 #include <poll.h>
 #include <cstring>
 #include <cerrno>
-#include <iostream>
 #include <filesystem>
-#include <fstream>
 
 #include "config.h"
 
@@ -78,6 +74,10 @@
 #define MIN_INTERESTING 2
 #define TIMEOUT_MS 10000
 #define USE_TIMEOUT false
+// Hash-based subsequence pre-filtering (FindHashCandidates) vs. checking
+// every known sequence directly. It doesn't appear to save
+// meaningful time relative to a direct check. May hinder the detection.
+#define USE_HASH_FILTER false
 #define HASHED_SEQUENCE_FILENAME "subsequence_map"
 
 using namespace llvm;
@@ -333,32 +333,9 @@ bool TimeoutCall(long long input, long long (*FP)(long long), long long (*FP_mem
 }
 
 //If start and length are 0, then all returned entries are valid
-static SEQ RunFunction(std::unique_ptr<Module> module, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
+static SEQ RunFunction(llvm::orc::LLJIT &JIT, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
 {
-  // Create a ResourceTracker to track JIT'd memory allocated to our
-  // anonymous expression -- that way we can free it after executing.
-
-  auto LLJIT = ExitOnErr(LLJITBuilder().create());
-  //auto RT = LLJIT->getMainJITDylib().createResourceTracker();
-
-  //std::string targetTriple = LLJIT->getDataLayout().getStringRepresentation();
-  //module->setTargetTriple(targetTriple);
-  module->setDataLayout(LLJIT->getDataLayout());
-
-  //LLVMContext lcx;
-
-  //auto TSM = ThreadSafeModule(std::make_unique<Module>("sample.ll", lcx), std::make_unique<LLVMContext>());
-  //ExitOnErr(LLJIT->addIRModule(RT, std::move(TSM)));
-
-  auto TSM = llvm::orc::ThreadSafeModule(std::move(module), std::make_unique<llvm::LLVMContext>());
-  ExitOnErr(LLJIT->addIRModule(std::move(TSM)));
-
-  //InitializeModuleAndPassManager();
-
-
-  // Search the JIT for the __anon_expr symbol.
-  auto IRFunc = ExitOnErr(LLJIT->lookup(fun_name));
-  //assert(ExprSymbol && "Function not found");
+  auto IRFunc = ExitOnErr(JIT.lookup(fun_name));
 
   // Get the symbol's address and cast it to the right type (takes no
   // arguments, returns a double) so we can call it as a native function.
@@ -479,7 +456,7 @@ class SequenceTransform
 
 
       //Calculates the transform from the first two elements
-      static std::optional<SequenceTransform> GetTransform(int offset, SEQ left, SEQ right)
+      static std::optional<SequenceTransform> GetTransform(int offset, const SEQ& left, const SEQ& right)
       {
         //Search for negative offsets in reverse
         if (offset < 0)
@@ -536,7 +513,7 @@ class SequenceTransform
       
       }
 
-      bool Check(SEQ results, SEQ target, int threshold)
+      bool Check(const SEQ& results, const SEQ& target, int threshold)
       {
         int bad_count = 0;
         int count = 0;
@@ -590,16 +567,15 @@ class SequenceTransform
 }
 
 
-std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset = -1)
+std::optional<SequenceTransform> FindMatch(const SEQ& left, const SEQ& right, int max_offset = -1)
 {
-  
+
   if (max_offset == -1)
   {
     max_offset = std::min(left.size(), right.size());
   }
 
   int threshold = std::min(2 * SUBSEQUENCE_LEN, std::min((int)left.size(), (int)right.size()));
-  bool broke = false;
 
   std::optional<SequenceTransform> zst = SequenceTransform::GetTransform(0, left, right);
 
@@ -631,13 +607,13 @@ std::optional<SequenceTransform> FindMatch(SEQ left, SEQ right, int max_offset =
 }
 
 
-std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, std::unordered_set<std::string> possibilities, std::unique_ptr<Module> module, std::string fun_name, bool hasThis)
+std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_map<std::string, SEQ>& dataset, const std::unordered_set<std::string>& possibilities, llvm::orc::LLJIT &JIT, std::string fun_name, bool hasThis)
 {
   std::unordered_map<std::string,SequenceTransform> matches;
 
   int len = 4 * SUBSEQUENCE_LEN;
 
-  SEQ func_values = RunFunction(std::move(llvm::CloneModule(*module)), fun_name, 0, len, hasThis);
+  SEQ func_values = RunFunction(JIT, fun_name, 0, len, hasThis);
   for (std::string name : possibilities)
   {
     /*
@@ -769,41 +745,59 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
   SMDiagnostic err;
   std::unique_ptr<Module> module = parseIRFile(filename, err, lcx);
 
+  // Collect candidate functions (name + calling-convention shape) before
+  // handing the module's ownership over to the JIT below.
+  std::vector<std::pair<std::string, bool>> candidates;
   for (llvm::Function &fun : *module)
   {
     if (isValidCandidateFunction(&fun))
     {
-      std::cout << fun.getName().str() << "\n";
-      DEF_SEQ inputs(SUBSEQUENCE_LEN);
-      std::iota(inputs.begin(), inputs.end(), 0);
+      candidates.emplace_back(fun.getName().str(), fun.getFunctionType()->getNumParams() > 1);
+    }
+  }
 
-      bool hasThis = fun.getFunctionType()->getNumParams() > 1;
+  // Create a JIT for the module
+  auto JIT = ExitOnErr(LLJITBuilder().create());
+  module->setDataLayout(JIT->getDataLayout());
+  auto TSM = llvm::orc::ThreadSafeModule(std::move(module), std::make_unique<llvm::LLVMContext>());
+  ExitOnErr(JIT->addIRModule(std::move(TSM)));
 
-      SEQ values = RunFunction(llvm::CloneModule(*module), fun.getName().str(),0,SUBSEQUENCE_LEN + MAX_NEGATIVE_OFFSET, hasThis);
+  // When hash-based pre-filtering is off, every candidate checks against
+  // every known sequence anyway, so build that full name set once per file
+  // instead of rebuilding an identical copy of it for every candidate.
+  std::unordered_set<std::string> all_names;
+  if (!USE_HASH_FILTER)
+  {
+    for (const auto& [name, seq] : raw_sequences)
+    {
+      all_names.insert(name);
+    }
+  }
 
-      
+  for (const auto& [fun_name, hasThis] : candidates)
+  {
+    std::cout << fun_name << "\n";
 
-      //values = RunFunction(llvm::CloneModule(*module), fun.getName().str(), inputs);
+    SEQ values = RunFunction(*JIT, fun_name, 0, SUBSEQUENCE_LEN + MAX_NEGATIVE_OFFSET, hasThis);
 
-      //std::cout << hash_sequence(normalize(defined_values)) << "\n";
-      std::unordered_set<std::string> matches = FindHashCandidates(values, subsequences);
-      std::cout << "Matches: " << matches.size() << "\n";
-      //std::unordered_set<std::string> filtered_matches = FilterMatches(raw_sequences, matches, defined_values);
-      std::cout << "Filtered Matches: " << matches.size() << "\n";
-      //std::cout << "A000217? : " << matches.count("A000217") << "\n";
-      //std::cout << "A161680? : " << matches.count("A161680") << "\n";
-      std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, matches, llvm::CloneModule(*module), fun.getName().str(), hasThis);
+    std::unordered_set<std::string> hash_matches;
+    const std::unordered_set<std::string>* possibilities = &all_names;
+    if (USE_HASH_FILTER)
+    {
+      hash_matches = FindHashCandidates(values, subsequences);
+      possibilities = &hash_matches;
+    }
+    std::cout << "Matches: " << possibilities->size() << "\n";
+    std::unordered_map<std::string, SequenceTransform> full_matches = FilterMatches(raw_sequences, *possibilities, *JIT, fun_name, hasThis);
 
-
-      if (full_matches.size() >= 1)
+    if (full_matches.size() >= 1)
+    {
+      std::cout << filename << "," << fun_name;
+      for (auto& [name, transform] : full_matches)
       {
-        std::cout << filename << "," << fun.getName().str();
-        for (auto& [name, transform] : full_matches)
-        {
-          std::cout << "," << name << " " << transform;
-        }
-        std::cout << "\n";
+        std::cout << "," << name << " " << transform;
       }
+      std::cout << "\n";
     }
   }
 }
@@ -990,11 +984,18 @@ int main(int argc, char* argv[])
   }
   std::unordered_map<std::string, SEQ> raw_sequences = importRawSequences(seq_filename_opt.value());
 
-  //Temporarily removed serializing
-  std::unordered_map<long long, std::unordered_set<std::string>> subsequences = generate_subsequence_map(raw_sequences);
-
   std::optional<std::string> ir_filepath = getFlagValue(argc, argv, "-f");
   std::optional<std::string> eq_class_filepath = getFlagValue(argc, argv, "-e");
+
+  // The subsequence hash map is only needed for -e mode, or for -f mode
+  // when USE_HASH_FILTER is enabled -- skip building it otherwise (it's a
+  // full sliding-window hash pass over the entire OEIS dataset).
+  std::unordered_map<long long, std::unordered_set<std::string>> subsequences;
+  if (eq_class_filepath || (ir_filepath && USE_HASH_FILTER))
+  {
+    subsequences = generate_subsequence_map(raw_sequences);
+  }
+
   if (ir_filepath)
   {
     ProcessFile(raw_sequences, subsequences, ir_filepath.value());

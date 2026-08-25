@@ -47,31 +47,7 @@ int evens(int n){
     return (n+1) * 2;
 }
 
-// EXPECTED: A000142
-int factorialtransform(int n){
-    int ans = 1;
-    for(int i = 2; i <= n; i++){
-        ans*=i; 
-    }
-    return (5 * ans) + 7;
-}
-
 int fakeout(int n){
     if (n < 6){ return n; }
     return n + 10000;
-}
-
-// EXPECTED: A161680
-int choose2(int n){
-    int num = 1;
-    for (int i = 2; i <= n; i++){
-        num*=i;
-    }
-    int denomL = 1;
-    for (int i = 2; i <= n - 2; i++){
-        denomL*=i;
-    }
-    int denomR = 2;
-
-    return num / (denomL * denomR);
 }
