@@ -38,6 +38,8 @@
 //#include <cvc5/cvc5_parser.h>
 
 
+#include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <streambuf>
 #include <sstream>
@@ -560,10 +562,46 @@ class SequenceTransform
       friend std::ostream &operator<<(std::ostream &Str, SequenceTransform const &v);
   };
 
-  std::ostream & operator<<(std::ostream & Str, SequenceTransform const & st) { 
+  std::ostream & operator<<(std::ostream & Str, SequenceTransform const & st) {
   // print something from v to str, e.g: Str << v.getX();
   Str << "(" << st.offset << " " << st.num << "/" << st.den << " " << st.b << ")";
   return Str;
+}
+
+// Extracts the numeric part of an OEIS ID like "A000027" -> 27, so IDs can
+// be compared by sequence number rather than lexicographically.
+long long OeisNumber(const std::string& id)
+{
+  size_t i = 0;
+  while (i < id.size() && (id[i] < '0' || id[i] > '9')) { i++; }
+  if (i == id.size()) { return LLONG_MAX; }
+  try { return std::stoll(id.substr(i)); }
+  catch (...) { return LLONG_MAX; }
+}
+
+// Ranks matches so the "simplest"/most plausible ones sort first: no
+// offset beats any offset; among offsets, smaller magnitude is better; an
+// exact 1:1 scale (num == den, i.e. no multiplier) beats any other ratio;
+// among scaled ratios, a simpler (smaller) fraction is better; a smaller
+// additive constant is better; and, as a last-resort tie-breaker, a lower
+// OEIS sequence number is preferred (e.g. A000027 over A161680) since
+// earlier-catalogued sequences tend to be the more fundamental/likely ones.
+bool IsBetterMatch(const std::pair<std::string, SequenceTransform>& a,
+                    const std::pair<std::string, SequenceTransform>& b)
+{
+  auto key = [](const SequenceTransform& t) {
+    return std::make_tuple(
+      t.offset != 0,
+      std::abs(t.offset),
+      t.num != t.den,
+      std::abs(t.num) + std::abs(t.den),
+      std::abs(t.b));
+  };
+
+  auto ka = key(a.second);
+  auto kb = key(b.second);
+  if (ka != kb) { return ka < kb; }
+  return OeisNumber(a.first) < OeisNumber(b.first);
 }
 
 
@@ -792,8 +830,11 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
 
     if (full_matches.size() >= 1)
     {
+      std::vector<std::pair<std::string, SequenceTransform>> sorted_matches(full_matches.begin(), full_matches.end());
+      std::sort(sorted_matches.begin(), sorted_matches.end(), IsBetterMatch);
+
       std::cout << filename << "," << fun_name;
-      for (auto& [name, transform] : full_matches)
+      for (auto& [name, transform] : sorted_matches)
       {
         std::cout << "," << name << " " << transform;
       }
