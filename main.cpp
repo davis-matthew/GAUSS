@@ -30,6 +30,8 @@
 #include "llvm/Transforms/Scalar/EarlyCSE.h"
 #include "llvm/ExecutionEngine/Orc/LLJIT.h"
 #include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
+#include "llvm/ExecutionEngine/Orc/ExecutionUtils.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/TargetSelect.h"
 #include <llvm/Transforms/Utils/Cloning.h>
 
@@ -335,9 +337,15 @@ bool TimeoutCall(long long input, long long (*FP)(long long), long long (*FP_mem
 }
 
 //If start and length are 0, then all returned entries are valid
-static SEQ RunFunction(llvm::orc::LLJIT &JIT, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
+static std::optional<SEQ> RunFunction(llvm::orc::LLJIT &JIT, std::string fun_name, long long start = 0, long long length = 0, bool hasThis = false)
 {
-  auto IRFunc = ExitOnErr(JIT.lookup(fun_name));
+  auto Sym = JIT.lookup(fun_name);
+  if (!Sym)
+  {
+    std::cout << "Skipping " << fun_name << ": " << llvm::toString(Sym.takeError()) << "\n";
+    return std::nullopt;
+  }
+  auto IRFunc = *Sym;
 
   // Get the symbol's address and cast it to the right type (takes no
   // arguments, returns a double) so we can call it as a native function.
@@ -651,7 +659,12 @@ std::unordered_map<std::string,SequenceTransform> FilterMatches(std::unordered_m
 
   int len = 4 * SUBSEQUENCE_LEN;
 
-  SEQ func_values = RunFunction(JIT, fun_name, 0, len, hasThis);
+  std::optional<SEQ> func_values_opt = RunFunction(JIT, fun_name, 0, len, hasThis);
+  if (!func_values_opt) // std::nullopt means the function crashed
+  {
+    return matches;
+  }
+  SEQ func_values = std::move(*func_values_opt);
   for (std::string name : possibilities)
   {
     /*
@@ -796,6 +809,11 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
 
   // Create a JIT for the module
   auto JIT = ExitOnErr(LLJITBuilder().create());
+  // Let JIT'd code resolve against symbols already linked into this process
+  // (libc, libstdc++, libm, ...) instead of failing to find them.
+  JIT->getMainJITDylib().addGenerator(
+      ExitOnErr(llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
+          JIT->getDataLayout().getGlobalPrefix())));
   module->setDataLayout(JIT->getDataLayout());
   auto TSM = llvm::orc::ThreadSafeModule(std::move(module), std::make_unique<llvm::LLVMContext>());
   ExitOnErr(JIT->addIRModule(std::move(TSM)));
@@ -816,7 +834,12 @@ void ProcessFile(std::unordered_map<std::string, SEQ>& raw_sequences, std::unord
   {
     std::cout << fun_name << "\n";
 
-    SEQ values = RunFunction(*JIT, fun_name, 0, SUBSEQUENCE_LEN + MAX_NEGATIVE_OFFSET, hasThis);
+    std::optional<SEQ> values_opt = RunFunction(*JIT, fun_name, 0, SUBSEQUENCE_LEN + MAX_NEGATIVE_OFFSET, hasThis);
+    if (!values_opt) // skips functions where the JIT crashed
+    {
+      continue;
+    }
+    SEQ values = std::move(*values_opt);
 
     std::unordered_set<std::string> hash_matches;
     const std::unordered_set<std::string>* possibilities = &all_names;
