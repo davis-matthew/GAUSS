@@ -1,3 +1,9 @@
-repos/
-raw_sequences.csv
+# generated: `make` (build/) and `make db` (data/)
+build/
+data/
+# working directories of the tools (build_ir.py's defaults)
+ir/
+work/
 .env
+# Python bytecode
+__pycache__/

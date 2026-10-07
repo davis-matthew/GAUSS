@@ -1,0 +1,4 @@
+# Python packages for the tools (the database generator needs only tqdm;
+# `make` installs that one itself if it is missing).
+tqdm             # oeis_db/generate_oeis_db.py
+requests         # find_repos/find_repos.py

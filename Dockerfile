@@ -1,65 +1,38 @@
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt update -y
-RUN apt install -y file git cmake ninja-build python3 python-is-python3 python3-pip zlib1g-dev libtinfo-dev libxml2-dev vim clang golang-go
+RUN apt update -y && apt install -y \
+    file git cmake ninja-build python3 python-is-python3 python3-pip python3-requests \
+    python3-tqdm zlib1g-dev libtinfo-dev libxml2-dev libgmp-dev vim clang golang-go curl
 
-RUN apt install -y python3-requests python3-bs4 python3-tqdm pipx
-RUN pip install --break-system-packages tree-sitter tree-sitter-cpp
-
+#LLVM is built from source, as a Debug build. Ninja may run out of memory under
+#Docker's limits; lower -j if it does, or raise it if there is memory to spare.
 WORKDIR /root
-RUN git clone https://github.com/llvm/llvm-project
+RUN git clone --branch llvmorg-21.1.0 --depth 1 https://github.com/llvm/llvm-project
 WORKDIR /root/llvm-project
-RUN git checkout llvmorg-21.1.0
 RUN cmake -S llvm -B build -G Ninja -DLLVM_ENABLE_PROJECTS=clang -DCMAKE_BUILD_TYPE=Debug
 RUN ninja -j 16 -C build
-#Because of docker limitations, Ninja build of LLVM may be memory constrained
-#Number of threads can be increased if there is excess memory
 
-#Must build LLVM from source to get debug build
+#Set up the matcher (src/), its tests and tools, and the OEIS database (data/).
+#`make` builds the matcher against the LLVM above and generates the database
+#from a shallow bare clone of oeisdata -- unless data/ in the build context
+#already holds it (see .dockerignore), in which case it is used as is.
 
-
-#RUN alias clang='/root/go/bin/gclang'
-#RUN alias clang++='/root/go/bin/gclang++'
-#RUN alias gcc='/root/go/bin/gclang'
-#RUN alias g++='/root/go/bin/gclang++'
-
-#Setup sequence search script
-
-WORKDIR /root
-COPY main.cpp ./main.cpp
-COPY config.h ./config.h
-COPY Makefile ./Makefile
-COPY search_repos.py ./search_repos.py
-COPY raw_sequences.csv ./raw_sequences.csv
-COPY sample.c ./sample.c
-
+WORKDIR /root/oeis-project
+COPY . .
 RUN make
 
-#Set up swe-agent
-
-RUN pipx install --pip-args='--pre' mini-swe-agent
-
-#Set up gllvm
+#Set up gllvm (tools/build_ir/build_ir.py points each build at gclang/gclang++
+#itself, through a private PATH directory; the system compilers stay as they are)
 
 RUN go install github.com/SRI-CSL/gllvm/cmd/...@latest
+ENV PATH=/root/go/bin:$PATH
 ENV LLVM_COMPILER_PATH=/root/llvm-project/build/bin
 
-WORKDIR /usr/bin
-RUN mv clang b_clang ; ln -s /root/go/bin/gclang clang
-RUN mv clang++ b_clang++ ; ln -s /root/go/bin/gclang++ clang++
-RUN mv gcc b_gcc ; ln -s /root/go/bin/gclang gcc
-RUN mv g++ b_g++ ; ln -s /root/go/bin/gclang++ g++
+#Set up Claude Code, the agent build_ir.py builds repositories with. Pass the
+#credentials at run time, e.g. docker run -e ANTHROPIC_API_KEY=...
 
-WORKDIR /root
+RUN curl -fsSL https://claude.ai/install.sh | bash
+ENV PATH=/root/.local/bin:$PATH
 
-COPY ./.env /root/.config/mini-swe-agent/.env
-COPY mini.yaml /root/.local/share/pipx/venvs/mini-swe-agent/lib/python3.12/site-packages/minisweagent/config/mini.yaml
-COPY default.yaml /root/.local/share/pipx/venvs/mini-swe-agent/lib/python3.12/site-packages/minisweagent/config/default.yaml
-
-
-
-#/root/.local/bin/mini -t "https://github.com/OpenMD/OpenMD" --yolo --exit-immediately
-
-# /root/go/bin/get-bc icosahedralBuilder
-# /root/llvm-project/build/bin/llvm-dis
+#e.g. make test, or tools/build_ir/build_ir.py https://github.com/OpenMD/OpenMD

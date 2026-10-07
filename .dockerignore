@@ -1,0 +1,11 @@
+# Kept out of the image build context. Of data/ only the generated database is
+# sent, so an existing one is reused instead of regenerated.
+.git
+build
+ir
+work
+data/*
+!data/raw_sequences.bin
+!data/sequence_meta.tsv
+**/__pycache__
+*.o
