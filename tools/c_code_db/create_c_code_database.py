@@ -32,7 +32,10 @@ read from it by A-number; see tools/oeisdata.py):
      (--max-attempts) or the per-sequence time budget (--seq-timeout) runs
      out -- then record `skipped_timeout` and move on, so nothing hard can
      stall a 380k-sequence run. With --escalate-model, the attempts after the
-     first --escalate-after go to a stronger model;
+     first --escalate-after go to a stronger model. The model may instead
+     answer NO_IMPLEMENTATION when there is no practical way to compute the
+     sequence; that is recorded `declined` (after a fresh look from the
+     escalation model, if there is one) and left for --retry-failed;
   6. move the helpers of a validated function into c/utils (c_helpers.py), one
      header each, shared with every sequence defining the same helper;
   7. write the function under a standard header -- A-number and name, link,
@@ -88,7 +91,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import variants as V
 from c_helpers import HelperLibrary
@@ -111,6 +116,7 @@ COMPILE_ERROR = "compile_error"
 RUNTIME_ERROR = "runtime_error"    # crashed / non-zero exit
 TIMEOUT       = "timeout"
 NO_CODE       = "no_code"          # LLM returned nothing that looks like C
+DECLINED      = "declined"         # LLM says there is no practical way to compute it
 LLM_ERROR     = "llm_error"
 SKIPPED       = "skipped"
 SKIPPED_HARD  = "skipped_timeout"   # ate its time budget; abandoned
@@ -299,7 +305,8 @@ First {n_terms} terms, as (n, a(n)) pairs:
 
 Requirements:
 1. Output EXACTLY ONE fenced code block, ```c ... ```, and nothing else that
-   matters -- no prose before or after that I need to read.
+   matters -- no prose before or after that I need to read. (The one
+   exception is requirement 10.)
 2. The block must define exactly this function, with external linkage
    (do NOT mark it `static`):
        seq_t a(idx_t n)
@@ -347,6 +354,18 @@ Requirements:
    For a recurrence give its initial values too (a(n) = a(n-1) + a(n-2),
    a(0) = 0, a(1) = 1); if the code computes by a search or a sieve rather
    than a formula, say that in a few words instead.
+10. If there is NO practical way to compute this sequence, do not write
+   code. Instead reply with exactly one line:
+       NO_IMPLEMENTATION: <one sentence saying why>
+   This is for sequences that cannot honestly be computed from a definition:
+   - even the listed terms took a major search or a research result that no
+     short program can redo within the time limit (keyword "hard" often
+     means this);
+   - the terms are empirical data, not derived from anything;
+   - the definition is vague, or depends on an open problem.
+   Do NOT use it just because the sequence is tricky or slow. A brute-force
+   search or sieve that gets the listed terms within the limit is still
+   worth writing.
 """
 
 RETRY_TEMPLATE = """\
@@ -356,8 +375,11 @@ That C function is not correct. Here is what happened:
 
 Send a corrected version: the same single ```c block defining
 `seq_t a(idx_t n)`, under all of the original requirements. Fix the cause
-rather than special-casing the indices listed above.
+rather than special-casing the indices listed above. (If it is now clear
+that requirement 10 applies, give the NO_IMPLEMENTATION line instead.)
 """
+
+_DECLINE = re.compile(r"^[\s>*_`]*NO_IMPLEMENTATION[*_`]*\s*:[\s*_`]*(.+)$", re.M)
 
 
 HELPERS_TEMPLATE = """
@@ -406,6 +428,181 @@ class LLMError(Exception):
     pass
 
 
+class UsageLimitError(LLMError):
+    """The account is out of usage. `resets_at` is when the message says it
+    comes back (epoch seconds), or None if it does not say."""
+    def __init__(self, msg, resets_at=None):
+        super().__init__(msg)
+        self.resets_at = resets_at
+
+
+class Aborted(Exception):
+    """Ctrl-C while waiting out a usage limit: drop the sequence unrecorded."""
+
+
+# What the CLI says when the account is out of usage, in its various phrasings
+# ("Claude AI usage limit reached|<epoch>", "5-hour limit reached ∙ resets
+# 3pm", "You've hit your limit · resets Oct 9, 5pm (Europe/London)", ...).
+_LIMIT = re.compile(r"usage limit|limit reached|hit your (?:usage )?limit"
+                    r"|out of (?:extra )?usage|rate[ _-]?limit", re.I)
+_RESET_EPOCH = re.compile(r"limit reached\|(\d{9,11})")
+_RESET_IN = re.compile(r"resets?\s+in\s+(?:(\d+)\s*h\w*)?[\s,]*(?:(\d+)\s*m\w*)?", re.I)
+_RESET_AT = re.compile(
+    r"resets?\s+(?:at\s+|on\s+)?"
+    r"(?:(?P<date>[a-z]{3,9}\.?\s+\d{1,2}),?\s+(?:at\s+)?"
+    r"|(?P<wday>mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+(?:at\s+)?)?"
+    r"(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ampm>[ap]\.?m\.?)?"
+    r"(?:\s*\((?P<tz>[A-Za-z_]+(?:/[A-Za-z0-9_+\-]+)*)\))?", re.I)
+_WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def parse_reset(text, now=None):
+    """The reset time a usage-limit message names, as epoch seconds, or None.
+    A bare clock time is the next one to come; without a (Zone/Name) it is in
+    local time, which is the CLI's own."""
+    now = time.time() if now is None else now
+    if m := _RESET_EPOCH.search(text):
+        return float(m.group(1))
+    if (m := _RESET_IN.search(text)) and (m.group(1) or m.group(2)):
+        return now + 3600 * int(m.group(1) or 0) + 60 * int(m.group(2) or 0)
+    m = _RESET_AT.search(text)
+    if not m or not (m["m"] or m["ampm"]):       # a lone number is not a time
+        return None
+    h, mi = int(m["h"]), int(m["m"] or 0)
+    if m["ampm"]:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if m["ampm"][0].lower() == "p" else 0)
+    if h > 23 or mi > 59:
+        return None
+    try:
+        tz = ZoneInfo(m["tz"]) if m["tz"] else None
+    except Exception:
+        tz = None
+    t = datetime.fromtimestamp(now, tz).replace(hour=h, minute=mi, second=0, microsecond=0)
+    if m["date"]:
+        day = m["date"].replace(".", "")
+        for fmt in ("%b %d %Y", "%B %d %Y"):
+            try:
+                d = datetime.strptime(f"{day} {t.year}", fmt)
+                break
+            except ValueError:
+                d = None
+        if d is None:
+            return None
+        t = t.replace(month=d.month, day=d.day)
+        if t.timestamp() < now - 86400:           # "Jan 2" seen on Dec 31
+            t = t.replace(year=t.year + 1)
+    elif m["wday"]:
+        t += timedelta(days=(_WEEKDAYS.index(m["wday"][:3].lower()) - t.weekday()) % 7)
+        if t.timestamp() <= now:
+            t += timedelta(days=7)
+    elif t.timestamp() <= now:
+        t += timedelta(days=1)
+    return t.timestamp()
+
+
+class UsageGate:
+    """Holds every worker while the account is out of usage.
+
+    The first worker to hit the limit closes the gate until the reset the
+    message names (or --limit-retry from now, if it names none), and every
+    LLM call waits on it. When that time comes, one worker goes ahead alone:
+    its call is the probe. Success reopens the gate for all; another limit
+    message closes it again until the reset that one names. Without this, a
+    limit hit on a long run turns everything after it into llm_error."""
+
+    MARGIN = 60          # past the stated reset: clock skew, minute rounding
+
+    def __init__(self, retry):
+        self.retry = retry
+        self.cond = threading.Condition()
+        self.resume_at = 0.0             # closed until then; 0 = never closed
+        self.probing = False
+        self.stopped = False
+        self.announced = 0.0
+
+    def enter(self):
+        """Wait until this worker may call the LLM. Returns (seconds waited,
+        whether this call is the probe)."""
+        t0 = time.time()
+        with self.cond:
+            while True:
+                if self.stopped:
+                    raise Aborted()
+                now = time.time()
+                if now < self.resume_at:
+                    self.cond.wait(min(self.resume_at - now, 60))
+                elif self.probing:
+                    self.cond.wait(60)
+                else:
+                    probe = self.probing = bool(self.resume_at)
+                    return time.time() - t0, probe
+
+    def passed(self, probe):
+        with self.cond:
+            if self.resume_at and not probe:
+                # a call sent before the limit hit, finishing late: says
+                # nothing about now, so the gate stays shut for the probe
+                return
+            if self.resume_at:
+                print(f"[usage limit] available again at {time.strftime('%H:%M')}; resuming",
+                      flush=True)
+            self.resume_at, self.probing = 0.0, False
+            self.cond.notify_all()
+
+    def released(self, probe):
+        """The call failed some other way; if it was the probe, let another try."""
+        if probe:
+            with self.cond:
+                self.probing = False
+                self.cond.notify_all()
+
+    def tripped(self, exc):
+        with self.cond:
+            now = time.time()
+            stated = exc.resets_at is not None and now < exc.resets_at < now + 8 * 86400
+            until = exc.resets_at + self.MARGIN if stated else now + self.retry
+            # several workers trip at once; keep the latest
+            self.resume_at = max(self.resume_at, until)
+            self.probing = False
+            if abs(self.resume_at - self.announced) > self.MARGIN:
+                self.announced = self.resume_at
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(self.resume_at))
+                print(f"[usage limit] {str(exc)[:200]}\n[usage limit] pausing all workers "
+                      f"until {when} ({(self.resume_at - now) / 60:.0f} min"
+                      f"{'' if stated else ', reset time not given; will probe'})",
+                      flush=True)
+            self.cond.notify_all()
+
+    def abort(self):
+        with self.cond:
+            self.stopped = True
+            self.cond.notify_all()
+
+
+def call_llm(prompt, cfg, model):
+    """The backend call, waiting out usage limits (unless --limit-retry 0).
+    Returns (text, meta, seconds spent paused)."""
+    paused = 0.0
+    while True:
+        waited, probe = cfg.gate.enter()
+        paused += waited
+        try:
+            text, meta = BACKENDS[cfg.backend](prompt, cfg, model)
+        except UsageLimitError as exc:
+            if cfg.limit_retry <= 0:
+                cfg.gate.released(probe)
+                raise
+            cfg.gate.tripped(exc)
+            continue
+        except BaseException:
+            cfg.gate.released(probe)
+            raise
+        cfg.gate.passed(probe)
+        return text, meta, paused
+
+
 # Token accounting kept for every generation, per attempt (logs) and summed
 # per sequence (results.jsonl). Thinking tokens are part of output_tokens,
 # reported separately; cache tokens are input served from or written to the
@@ -434,11 +631,20 @@ def call_claude_cli(prompt, cfg, model=None):
                            timeout=cfg.llm_timeout)
     except subprocess.TimeoutExpired:
         raise LLMError(f"claude CLI timed out after {cfg.llm_timeout}s")
-    if p.returncode != 0:
-        raise LLMError(f"claude CLI exit {p.returncode}: {p.stderr.strip()[:500]}")
     try:
         obj = json.loads(p.stdout)
     except json.JSONDecodeError:
+        obj = None
+    if not isinstance(obj, dict):
+        obj = None
+    # A failed turn still prints its JSON result, with the reason in "result".
+    if p.returncode != 0 or (obj and obj.get("is_error")):
+        msg = " ".join(s.strip() for s in (str(obj.get("result") or "") if obj else p.stdout,
+                                           p.stderr) if s.strip())
+        if _LIMIT.search(msg) or (obj and obj.get("api_error_status") == 429):
+            raise UsageLimitError(f"claude CLI: {msg[:300]}", parse_reset(msg))
+        raise LLMError(f"claude CLI exit {p.returncode}: {msg[:500]}")
+    if obj is None:
         # Older/newer CLIs that ignore --output-format still give usable text.
         return p.stdout, {"backend": "claude-cli"}
     text = obj.get("result") or obj.get("content") or ""
@@ -479,6 +685,13 @@ def call_anthropic_api(prompt, cfg, model=None):
             model=model or "claude-sonnet-5",
             max_tokens=cfg.max_tokens,
             messages=[{"role": "user", "content": prompt}])
+    except anthropic.RateLimitError as exc:
+        try:
+            wait = float(exc.response.headers.get("retry-after"))
+        except (AttributeError, TypeError, ValueError):
+            wait = None
+        raise UsageLimitError(f"anthropic API: {exc}",
+                              time.time() + wait if wait is not None else None)
     except Exception as exc:                       # SDK raises a family of these
         raise LLMError(f"anthropic API: {exc}")
     text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text")
@@ -804,9 +1017,10 @@ def process_sequence(entry, cfg, store, out):
     # tail of those is long enough to stall a job array; better to bank
     # `skipped_timeout` and move on. (`--retry-failed` picks them back up.)
     deadline = started + cfg.seq_timeout if cfg.seq_timeout else None
+    paused = 0.0       # waiting out usage limits, not counted against the budget
 
     for attempt in range(1, cfg.max_attempts + 1):
-        if deadline and time.time() > deadline and attempt > 1:
+        if deadline and time.time() - paused > deadline and attempt > 1:
             rec["status"] = SKIPPED_HARD
             rec["note"] = (f"gave up after {time.time() - started:.0f}s "
                            f"({attempt - 1} attempt(s), budget {cfg.seq_timeout:.0f}s)")
@@ -818,7 +1032,8 @@ def process_sequence(entry, cfg, store, out):
             + RETRY_TEMPLATE.format(feedback=feedback))
 
         try:
-            text, meta = BACKENDS[cfg.backend](this_prompt, cfg, model)
+            text, meta, waited = call_llm(this_prompt, cfg, model)
+            paused += waited
         except LLMError as exc:
             # A generation that timed out will time out again; anything else
             # (auth, rate limit, a transport hiccup) is worth one more go
@@ -844,6 +1059,16 @@ def process_sequence(entry, cfg, store, out):
             # Only the retry prompts are logged in full; the first one is
             # log["prompt"] and repeating it per attempt bloats the file.
             entry_log["retry_prompt"] = this_prompt
+        declined = None if code else _DECLINE.search(text)
+        if declined:
+            rec["status"], rec["note"] = DECLINED, declined.group(1).strip()[:300]
+            log["attempts"].append(entry_log)
+            # The cheap model's word is not final: the escalation model gets a
+            # fresh look, without the decline in front of it to agree with.
+            if attempt < cfg.max_attempts and attempt_model(cfg, attempt + 1) != model:
+                feedback, code = None, None
+                continue
+            break
         if not code:
             rec["status"], rec["note"] = NO_CODE, "no C code block in the response"
             feedback = "Your reply contained no ```c code block at all."
@@ -962,7 +1187,9 @@ def process_sequence(entry, cfg, store, out):
         rec["code_path"] = str(write_code(out, entry, code, rec, cfg))
     if cfg.save_logs:
         write_log(out, entry, log)
-    rec["seconds"] = round(time.time() - started, 2)
+    rec["seconds"] = round(time.time() - started - paused, 2)
+    if paused:
+        rec["paused_seconds"] = round(paused)
     return rec
 
 
@@ -1126,6 +1353,11 @@ def main(argv=None):
                           "when it runs out is recorded skipped_timeout and the sweep "
                           "moves on. Checked between attempts, so an in-flight "
                           "attempt can overrun it by up to --llm-timeout (0 disables)")
+    llm.add_argument("--limit-retry", type=float, default=600.0, metavar="SECONDS",
+                     help="on hitting a usage limit, every worker pauses until the reset "
+                          "time the message gives (plus a minute), or this long when it "
+                          "gives none, then one call probes; 0 records llm_error instead "
+                          "(default: %(default)s)")
     llm.add_argument("--prompt-terms", type=int, default=24,
                      help="listed terms to put in the prompt")
 
@@ -1211,6 +1443,7 @@ def main(argv=None):
             (outdir / "failed" / "utils").symlink_to(Path("..") / "c" / "utils")
 
     store = oeisdata.BFileStore(cfg.repo, cfg.bfile_cache or (outdir / "bfiles"))
+    cfg.gate = UsageGate(cfg.limit_retry)
 
     results_path = outdir / "results.jsonl"
     done = set() if cfg.force else load_done(results_path, cfg.retry_failed)
@@ -1231,6 +1464,8 @@ def main(argv=None):
     def work(entry):
         try:
             rec = process_sequence(entry, cfg, store, outdir)
+        except Aborted:                               # unrecorded: redone on resume
+            return None
         except Exception as exc:                      # one bad entry, not the run
             rec = {"anum": entry.anum, "status": LLM_ERROR,
                    "note": f"{type(exc).__name__}: {exc}",
@@ -1255,13 +1490,20 @@ def main(argv=None):
             # front: the source is a 380k-entry stream and the point of
             # streaming it is not to hold it all in memory.
             with ThreadPoolExecutor(max_workers=cfg.jobs) as pool:
-                pending = set()
-                for entry in selected():
-                    pending.add(pool.submit(work, entry))
-                    if len(pending) >= cfg.jobs * 2:
-                        _done, pending = _wait_any(pending)
-                for f in pending:
-                    f.result()
+                try:
+                    pending = set()
+                    for entry in selected():
+                        pending.add(pool.submit(work, entry))
+                        if len(pending) >= cfg.jobs * 2:
+                            _done, pending = _wait_any(pending)
+                    for f in pending:
+                        f.result()
+                except KeyboardInterrupt:
+                    # leaving the `with` waits for the workers; free any
+                    # waiting out a usage limit, and start no more
+                    cfg.gate.abort()
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
         else:
             for entry in selected():
                 work(entry)
