@@ -72,6 +72,12 @@ says otherwise.
     ./create_c_code_database.py -o db --model claude-haiku-4-5-20251001 \\
         --escalate-model claude-opus-5-5 --escalate-after 1
 
+    # a local model behind an OpenAI-compatible server (vLLM), A200000 on;
+    # slurm/submit.sh runs this as a GPU job array
+    ./create_c_code_database.py -o db --backend openai --model gpt-oss-120b \\
+        --openai-base-url http://localhost:8000/v1 --reasoning-effort medium \\
+        --max-tokens 16384 --from-anum A200000
+
     # exercise the whole pipeline without spending tokens
     ./create_c_code_database.py --anum A000045 --backend mock -o /tmp/db
 """
@@ -704,6 +710,74 @@ def call_anthropic_api(prompt, cfg, model=None):
                   "thinking_tokens": 0}                  # no extended thinking requested
 
 
+_THINK = re.compile(r"<think>.*?</think>\s*", re.S)
+
+
+def call_openai_compat(prompt, cfg, model=None):
+    """An OpenAI-compatible /chat/completions endpoint: a local vLLM server
+    (tools/c_code_db/slurm/) or anything else that speaks the protocol.
+
+    A local server has no usage limit, but it can be briefly unreachable --
+    still loading, or restarting -- so connection failures and 5xx answers
+    are retried for up to --openai-wait seconds before the call fails;
+    otherwise a dead server would turn the rest of a shard into llm_error."""
+    import urllib.error
+    import urllib.request
+    body = {"model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": cfg.max_tokens}
+    if cfg.reasoning_effort:
+        body["reasoning_effort"] = cfg.reasoning_effort
+    if cfg.temperature is not None:
+        body["temperature"] = cfg.temperature
+    headers = {"Content-Type": "application/json"}
+    if key := os.environ.get("OPENAI_API_KEY"):
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(cfg.openai_base_url.rstrip("/") + "/chat/completions",
+                                 json.dumps(body).encode(), headers)
+    deadline = time.time() + cfg.openai_wait
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=cfg.llm_timeout) as r:
+                obj = json.load(r)
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:500]
+            if exc.code < 500 and exc.code != 429:     # bad request: retrying will not help
+                raise LLMError(f"openai-compat HTTP {exc.code}: {detail}")
+            err = f"HTTP {exc.code}: {detail}"
+        except TimeoutError:
+            raise LLMError(f"openai-compat call timed out after {cfg.llm_timeout}s")
+        except (urllib.error.URLError, OSError) as exc:
+            err = str(exc)
+        if time.time() >= deadline:
+            raise LLMError(f"openai-compat server unavailable for {cfg.openai_wait:.0f}s: {err}")
+        time.sleep(10)
+    try:
+        choice = obj["choices"][0]
+        msg = choice["message"]
+    except (KeyError, IndexError, TypeError):
+        raise LLMError(f"openai-compat: unexpected response {str(obj)[:300]}")
+    # vLLM's reasoning parsers put the chain of thought in its own field; a
+    # server started without one leaves <think> blocks in the content.
+    text = _THINK.sub("", msg.get("content") or "")
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+    u = obj.get("usage") or {}
+    meta = {"backend": "openai", "model": obj.get("model") or model,
+            "input_tokens": u.get("prompt_tokens", 0),
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0,
+            "output_tokens": u.get("completion_tokens", 0),
+            "thinking_tokens": (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0,
+            "cost_usd": 0.0,
+            "finish_reason": choice.get("finish_reason"),
+            "reasoning_chars": len(reasoning)}
+    if not text.strip():
+        raise LLMError(f"openai-compat returned no answer (finish_reason="
+                       f"{choice.get('finish_reason')}; raise --max-tokens if 'length')")
+    return text, meta
+
+
 def call_mock(prompt, cfg, model=None):
     """No LLM: emits a deliberately wrong function.
 
@@ -713,7 +787,8 @@ def call_mock(prompt, cfg, model=None):
     return "```c\nseq_t a(idx_t n) { return (seq_t)n; }\n```", {"backend": "mock"}
 
 
-BACKENDS = {"claude": call_claude_cli, "api": call_anthropic_api, "mock": call_mock}
+BACKENDS = {"claude": call_claude_cli, "api": call_anthropic_api, "openai": call_openai_compat,
+            "mock": call_mock}
 
 
 # ── C EXTRACTION, COMPILATION, EXECUTION ───────────────────────────────────
@@ -1259,38 +1334,48 @@ class ResultWriter:
     def __init__(self, path):
         self.path = Path(path)
         self.lock = threading.Lock()
-        self.fh = open(self.path, "a", buffering=1)
+        # One os.write per record on an O_APPEND descriptor, so the shards of
+        # a SLURM array can share one results.jsonl without interleaving lines.
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         self.counts = {}
         self.usage = {}
         self.usage_by_model = {}
 
     def add(self, rec):
         with self.lock:
-            self.fh.write(json.dumps(rec) + "\n")
+            line = (json.dumps(rec) + "\n").encode()
+            while line:
+                line = line[os.write(self.fd, line):]
             self.counts[rec["status"]] = self.counts.get(rec["status"], 0) + 1
             add_usage(self.usage, rec.get("usage") or {})
             for m, u in (rec.get("usage_by_model") or {}).items():
                 add_usage(self.usage_by_model.setdefault(m, {}), u)
 
     def close(self):
-        self.fh.close()
+        os.close(self.fd)
 
 
-def load_done(path, retry_failed):
+def load_done(path, retry_failed, redo_status=(), redo_bfile_failed=False):
     """A-numbers already recorded; with --retry-failed only the successful ones
-    count as done."""
-    done = set()
+    count as done, and a sequence whose latest record has a --redo-status
+    status does not count either."""
+    last = {}
     if not Path(path).is_file():
-        return done
+        return set()
     with open(path) as fh:
         for line in fh:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if not retry_failed or rec.get("status") in (OK, PARTIAL):
-                done.add(rec["anum"])
-    return done
+            st = rec.get("status")
+            if redo_bfile_failed and rec.get("bfile_source") == "lfs fetch failed" \
+                    and st != OK:
+                st = "bfile_failed"
+            last[rec["anum"]] = st
+    return {a for a, st in last.items()
+            if (not retry_failed or st in (OK, PARTIAL)) and st not in redo_status
+            and st != "bfile_failed"}
 
 
 def in_shard(anum, shard):
@@ -1301,6 +1386,14 @@ def in_shard(anum, shard):
         return int(anum[1:]) % n == i
     except ValueError:
         return True
+
+
+def in_range(anum, lo, hi):
+    try:
+        k = int(anum[1:])
+    except ValueError:
+        return True
+    return (lo is None or k >= lo) and (hi is None or k <= hi)
 
 
 def main(argv=None):
@@ -1316,6 +1409,10 @@ def main(argv=None):
     src.add_argument("--anum", action="append", metavar="Annnnnn",
                      help="one specific sequence (repeatable)")
     src.add_argument("--list", metavar="FILE", help="file of A-numbers, one per line")
+    src.add_argument("--from-anum", metavar="Annnnnn",
+                     help="skip sequences numbered below this one (e.g. A200000)")
+    src.add_argument("--to-anum", metavar="Annnnnn",
+                     help="skip sequences numbered above this one")
     src.add_argument("--limit", type=int, help="stop after this many sequences")
     src.add_argument("--shard", metavar="I/N",
                      help="process only shard I of N (for SLURM job arrays)")
@@ -1325,6 +1422,12 @@ def main(argv=None):
     out.add_argument("--force", action="store_true", help="redo sequences already recorded")
     out.add_argument("--retry-failed", action="store_true",
                      help="resume, but retry everything that did not validate")
+    out.add_argument("--redo-status", action="append", default=[], metavar="STATUS",
+                     help="resume, but redo sequences whose latest record has this status "
+                          "(repeatable), e.g. skipped_timeout")
+    out.add_argument("--redo-bfile-failed", action="store_true",
+                     help="resume, but redo sequences whose b-file could not be fetched "
+                          "last time (so were checked without one)")
     out.add_argument("--no-helper-extraction", dest="extract_helpers", action="store_false",
                      help="leave helper functions in each sequence's file instead of "
                           "moving them to c/utils (and do not list c/utils in the prompt)")
@@ -1339,7 +1442,20 @@ def main(argv=None):
     llm.add_argument("--claude-arg", action="append", default=[], dest="claude_extra_args",
                      metavar="ARG", help="extra argument for the claude CLI (repeatable)")
     llm.add_argument("--llm-timeout", type=float, default=300.0)
-    llm.add_argument("--max-tokens", type=int, default=4096, help="backend=api only")
+    llm.add_argument("--max-tokens", type=int, default=4096,
+                     help="backend=api and openai only; for a reasoning model this "
+                          "includes its thinking, so give it room (e.g. 16384)")
+    llm.add_argument("--openai-base-url",
+                     default=os.environ.get("OPENAI_BASE_URL", "http://localhost:8000/v1"),
+                     help="backend=openai: the server's /v1 URL (default: $OPENAI_BASE_URL, "
+                          "else %(default)s)")
+    llm.add_argument("--openai-wait", type=float, default=600.0, metavar="SECONDS",
+                     help="backend=openai: how long to keep retrying an unreachable server "
+                          "before a call fails")
+    llm.add_argument("--reasoning-effort", choices=["low", "medium", "high"],
+                     help="backend=openai: reasoning_effort sent with each request "
+                          "(gpt-oss and other models that take it)")
+    llm.add_argument("--temperature", type=float, help="backend=openai: sampling temperature")
     llm.add_argument("--max-attempts", type=int, default=3,
                      help="generation attempts per sequence, errors fed back between them")
     llm.add_argument("--escalate-model", metavar="MODEL",
@@ -1385,6 +1501,9 @@ def main(argv=None):
     bf.add_argument("--bfile-cache", default=None,
                     help="where fetched b-files are kept (default: OUT/bfiles); "
                          "shards of one sweep can share one")
+    bf.add_argument("--bfile-db", default=None, metavar="SQLITE",
+                    help="b-files prefetched by prefetch_bfiles.py, read before the "
+                         "cache and the network")
     bf.add_argument("--full-check-max", type=int, default=1000, metavar="N",
                     help="a finite sequence with every term known (fini, full) and at most "
                          "N b-file terms beyond the listed ones is checked against all of "
@@ -1403,6 +1522,17 @@ def main(argv=None):
             cfg.shard = (i, n)
         except ValueError:
             ap.error("--shard wants I/N, e.g. 3/64")
+    def anum_number(flag, value):
+        if value is None:
+            return None
+        m = re.fullmatch(r"A?(\d+)", value.strip().upper())
+        if not m:
+            ap.error(f"{flag} wants an A-number, e.g. A200000")
+        return int(m.group(1))
+    cfg.from_anum = anum_number("--from-anum", cfg.from_anum)
+    cfg.to_anum = anum_number("--to-anum", cfg.to_anum)
+    if cfg.backend == "openai" and not cfg.model:
+        ap.error("backend=openai needs --model (the server's model name)")
     if shutil.which(cfg.cc) is None:
         ap.error(f"compiler not found: {cfg.cc}")
     if cfg.backend == "claude" and shutil.which(cfg.claude_path) is None \
@@ -1442,11 +1572,12 @@ def main(argv=None):
         if not (outdir / "failed" / "utils").exists():
             (outdir / "failed" / "utils").symlink_to(Path("..") / "c" / "utils")
 
-    store = oeisdata.BFileStore(cfg.repo, cfg.bfile_cache or (outdir / "bfiles"))
+    store = oeisdata.BFileStore(cfg.repo, cfg.bfile_cache or (outdir / "bfiles"), db=cfg.bfile_db)
     cfg.gate = UsageGate(cfg.limit_retry)
 
     results_path = outdir / "results.jsonl"
-    done = set() if cfg.force else load_done(results_path, cfg.retry_failed)
+    done = set() if cfg.force else load_done(results_path, cfg.retry_failed, set(cfg.redo_status),
+                                              cfg.redo_bfile_failed)
     writer = ResultWriter(results_path)
     if done and not cfg.quiet:
         print(f"[resume] {len(done)} sequence(s) already recorded in {results_path}")
@@ -1454,7 +1585,8 @@ def main(argv=None):
     def selected():
         n = 0
         for entry in iter_entries(cfg):
-            if entry.anum in done or not in_shard(entry.anum, cfg.shard):
+            if entry.anum in done or not in_shard(entry.anum, cfg.shard) \
+                    or not in_range(entry.anum, cfg.from_anum, cfg.to_anum):
                 continue
             yield entry
             n += 1

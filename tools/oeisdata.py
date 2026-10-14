@@ -70,8 +70,17 @@ def show(repo, path):
 class BFileStore:
     """b-files by A-number, cached under `cache_dir`."""
 
-    def __init__(self, repo, cache_dir, timeout=30, min_interval=0.2):
+    def __init__(self, repo, cache_dir, timeout=30, min_interval=0.2, db=None):
+        """`db`: an SQLite file of b-files (c_code_db/prefetch_bfiles.py),
+        consulted before the cache and the network. Opened read-only and
+        immutable, so it must not change while it is in use."""
         self.repo = repo
+        self._db = None
+        self._db_lock = threading.Lock()
+        if db:
+            import sqlite3
+            self._db = sqlite3.connect(f"file:{Path(db).resolve()}?mode=ro&immutable=1",
+                                       uri=True, check_same_thread=False)
         self.cache_dir = Path(cache_dir)
         self.timeout = timeout
         self.min_interval = min_interval
@@ -81,6 +90,13 @@ class BFileStore:
 
     def get(self, anum):
         """(text, source): the b-file, or (None, why) when there is none."""
+        if self._db is not None:
+            import zlib
+            with self._db_lock:
+                row = self._db.execute("SELECT data FROM bfiles WHERE anum = ?",
+                                       (anum,)).fetchone()
+            if row:
+                return zlib.decompress(row[0]).decode("utf-8", "replace"), "db"
         fname = f"b{anum[1:]}.txt"
         cached = self.cache_dir / anum_dir(anum) / fname
         if cached.is_file():

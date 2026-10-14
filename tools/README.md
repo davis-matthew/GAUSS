@@ -62,6 +62,30 @@ cost. Every record carries its token use (`usage`, `usage_by_model`:
 input, cache, output and thinking tokens, and cost) and `attempt_models`; the
 logs keep each attempt's; a run ends with the totals.
 
+**Local models.** `--backend openai` talks to any OpenAI-compatible server,
+such as a vLLM server on a GPU node (`vllm serve openai/gpt-oss-20b
+--reasoning-parser openai_gptoss`); `--openai-base-url`, `--reasoning-effort`
+and `--max-tokens` (which counts a reasoning model's thinking) go with it.
+`--from-anum`/`--to-anum` limit the range, and `--shard I/N` splits it across
+jobs, which can share one output directory.
+
+**B-files in bulk.** Fetched one per sequence, b-files come from oeis.org's
+LFS endpoint, which answers 429 Too Many Requests when many jobs behind one
+address ask at once -- and a sequence checked without its b-file is at best
+`partial`. `prefetch_bfiles.py` fetches them up front, 100 per request, into
+one SQLite file (one inode; ~10 GB for A100000 on), which `--bfile-db` reads:
+
+```bash
+tools/c_code_db/prefetch_bfiles.py --from-anum A100000 -o data/bfiles.sqlite
+tools/c_code_db/create_c_code_database.py -o db --bfile-db data/bfiles.sqlite \
+    --backend openai --model gpt-oss-20b --reasoning-effort medium \
+    --max-tokens 16384 --from-anum A100000 --shard 0/48 -j 10
+```
+
+On resuming, `--redo-status STATUS` (e.g. `skipped_timeout`) redoes the
+sequences whose latest record has that status, and `--redo-bfile-failed` those
+that were checked without their b-file.
+
 **One generic function, every width.** Each sequence is written once as
 `seq_t a(idx_t n)` in code that is valid C and C++ alike (`variants.py`). The
 value type `seq_t` is built at 8, 16, 32, 64 and 128 bits (unsigned for `nonn`
