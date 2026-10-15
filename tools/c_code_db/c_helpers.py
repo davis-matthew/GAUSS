@@ -178,6 +178,36 @@ def _calls(func, names):
     return {g for g in names if g != func.name and re.search(rf"\b{re.escape(g)}\s*\(", body)}
 
 
+# Width and type suffixes that tell apart variants of one helper:
+# is_prime_u64, isPrime, is_prime64 and is_prime all name the same idea.
+_VARIANT_SUFFIX = re.compile(r"(u?int(8|16|32|64|128)t?|[ui](8|16|32|64|128)|64|128"
+                             r"|ull|ul|ll|seqt|seq|idx|local|func|fn)$")
+
+
+def helper_family(name):
+    n = name.lower().replace("_", "")
+    while True:
+        m = _VARIANT_SUFFIX.sub("", n)
+        if m == n or not m:
+            return n
+        n = m
+
+
+def core_helpers(uses, min_uses):
+    """The small core of a library worth listing in every prompt: helpers that
+    at least `min_uses` sequences include, one per family (the most used).
+    uses: name -> number of sequences that include it."""
+    rank = lambda name: (uses[name], -len(name), name)   # ties: the plainer name
+    best = {}
+    for name, k in uses.items():
+        if k < min_uses:
+            continue
+        fam = helper_family(name)
+        if fam not in best or rank(name) > rank(best[fam]):
+            best[fam] = name
+    return set(best.values())
+
+
 # ── THE LIBRARY ────────────────────────────────────────────────────────────
 
 class HelperLibrary:
@@ -202,11 +232,17 @@ class HelperLibrary:
             finally:
                 fcntl.flock(fh, fcntl.LOCK_UN)
 
-    def signatures(self):
-        """One declaration per helper in the library, e.g.
-        `long long gcd(long long x, long long y);` -- what a prompt lists."""
+    def names(self):
+        return {h.stem for h in self.root.glob("*.h")}
+
+    def signatures(self, names=None):
+        """One declaration per helper in the library (or just the given
+        names), e.g. `long long gcd(long long x, long long y);` -- what a
+        prompt lists."""
         sigs = []
         for h in sorted(self.root.glob("*.h")):
+            if names is not None and h.stem not in names:
+                continue
             for f in top_level_functions(h.read_text(errors="replace")):
                 if f.name == h.stem:
                     head = f.text[:mask(f.text).index("{")]

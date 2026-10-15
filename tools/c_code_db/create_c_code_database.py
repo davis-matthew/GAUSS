@@ -102,7 +102,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import variants as V
-from c_helpers import HelperLibrary
+from c_helpers import HelperLibrary, core_helpers
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import oeisdata
@@ -393,6 +393,50 @@ HELPERS_TEMPLATE = """
    #include "../utils/NAME.h" for its NAME (e.g. #include "../utils/gcd.h")
    and call it; do not define a function with any of these names yourself:
 {signatures}"""
+
+
+class PromptHelpers:
+    """The helper signatures a prompt lists. `all` lists the whole library,
+    which grows with the sweep (2000+ helpers, ~25k tokens, by the end of a
+    50k-sequence run); `core` lists only the helpers that at least min_uses
+    validated or partial sequences include, one per family of variants
+    (c_helpers.core_helpers), recounted from results.jsonl every few minutes.
+    Every helper stays includable either way."""
+
+    REFRESH = 600
+
+    def __init__(self, library, results_path, mode, min_uses):
+        self.library, self.results_path = library, Path(results_path)
+        self.mode, self.min_uses = mode, min_uses
+        self._lock = threading.Lock()
+        self._at, self._sigs = 0.0, []
+
+    def signatures(self):
+        if self.mode == "all":
+            return self.library.signatures()
+        with self._lock:
+            if time.time() - self._at > self.REFRESH:
+                self._sigs = self.library.signatures(core_helpers(self._uses(), self.min_uses))
+                self._at = time.time()
+            return self._sigs
+
+    def _uses(self):
+        latest = {}
+        if self.results_path.is_file():
+            with open(self.results_path) as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    latest[rec["anum"]] = rec
+        have = self.library.names()
+        uses = {}
+        for rec in latest.values():
+            if rec.get("status") in (OK, PARTIAL):
+                for h in set(rec.get("helpers") or ()) & have:
+                    uses[h] = uses.get(h, 0) + 1
+        return uses
 
 
 def build_prompt(entry, n_terms, run_timeout, max_n, helpers=()):
@@ -1083,7 +1127,7 @@ def process_sequence(entry, cfg, store, out):
 
     prompt = build_prompt(entry, cfg.prompt_terms,
                           cfg.run_timeout, cfg.bfile_max_n,
-                          helpers=cfg.helpers.signatures() if cfg.helpers else ())
+                          helpers=cfg.prompt_helpers.signatures() if cfg.helpers else ())
     log = {"anum": entry.anum, "prompt": prompt, "attempts": []}
     feedback, code, best = None, None, None
 
@@ -1431,6 +1475,12 @@ def main(argv=None):
     out.add_argument("--no-helper-extraction", dest="extract_helpers", action="store_false",
                      help="leave helper functions in each sequence's file instead of "
                           "moving them to c/utils (and do not list c/utils in the prompt)")
+    out.add_argument("--prompt-helpers", choices=("all", "core"), default="all",
+                     help="which c/utils helpers the prompt lists: all of them (default), or "
+                          "only the core that --core-min-uses validated sequences include")
+    out.add_argument("--core-min-uses", type=int, default=3, metavar="K",
+                     help="--prompt-helpers core: list helpers included by at least K "
+                          "validated or partial sequences (default 3)")
     out.add_argument("--no-logs", dest="save_logs", action="store_false",
                      help="do not keep per-sequence prompt/response logs")
     out.add_argument("-q", "--quiet", action="store_true")
@@ -1571,6 +1621,10 @@ def main(argv=None):
         (outdir / "failed").mkdir(exist_ok=True)
         if not (outdir / "failed" / "utils").exists():
             (outdir / "failed" / "utils").symlink_to(Path("..") / "c" / "utils")
+
+    cfg.prompt_helpers = (PromptHelpers(cfg.helpers, outdir / "results.jsonl",
+                                        cfg.prompt_helpers, cfg.core_min_uses)
+                          if cfg.helpers else None)
 
     store = oeisdata.BFileStore(cfg.repo, cfg.bfile_cache or (outdir / "bfiles"), db=cfg.bfile_db)
     cfg.gate = UsageGate(cfg.limit_retry)
