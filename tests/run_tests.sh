@@ -5,6 +5,10 @@
 #   // EXPECTED-REGION: <function> <output>=f(<input>) <A-number>    (at -O0)
 #   // UNEXPECTED-REGION: <function> <output>=f(<input>)             (at -O0)
 #   // EXPECTED-OPT: <function> <A-number>              (at -O1 and -O2)
+#   // EXPECTED-CLOSED: <function> <output>=f(<input>) <closed form>   (at -O0)
+#
+# A closed form is written as the REGION line gives it, without commas, e.g.
+# `f(n) = 3*n + 1` or `f(n) = (0 1 2 3)[n mod 4]`.
 #
 # Names may be qualified, e.g. bump[1]::x for `x` in the copy of bump() one
 # call below the region's top. Optimised builds rename and fold variables, so
@@ -35,6 +39,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 EXPECTED_RE='^[[:space:]]*//[[:space:]]*EXPECTED-REGION:[[:space:]]*([A-Za-z_0-9:]+)[[:space:]]+([^=[:space:]]+)=f\(([^)]+)\)[[:space:]]+(A[0-9]+)'
 UNEXPECTED_RE='^[[:space:]]*//[[:space:]]*UNEXPECTED-REGION:[[:space:]]*([A-Za-z_0-9:]+)[[:space:]]+([^=[:space:]]+)=f\(([^)]+)\)'
+CLOSED_RE='^[[:space:]]*//[[:space:]]*EXPECTED-CLOSED:[[:space:]]*([A-Za-z_0-9:]+)[[:space:]]+([^=[:space:]]+)=f\(([^)]+)\)[[:space:]]+(.*[^[:space:]])[[:space:]]*$'
 OPT_RE='^[[:space:]]*//[[:space:]]*EXPECTED-OPT:[[:space:]]*([A-Za-z_0-9:]+)[[:space:]]+(A[0-9]+)'
 
 # run <compiler> <source> <opt level>: compile and run, leaving OUTPUT and IR
@@ -60,6 +65,13 @@ check_exact() {   # source
                 pass "-O0 $fn: $out = f($in) matches $seq"
             else
                 fail "-O0 $fn: $out = f($in) did not match $seq"
+            fi
+        elif [[ "$line" =~ $CLOSED_RE ]]; then
+            fn="${BASH_REMATCH[1]}" out="${BASH_REMATCH[2]}" in="${BASH_REMATCH[3]}" form="${BASH_REMATCH[4]}"
+            if region_line "$fn" "$out" "$in" | grep -qF ",closed $form"; then
+                pass "-O0 $fn: $out = f($in) is $form"
+            else
+                fail "-O0 $fn: $out = f($in) was not reported as $form"
             fi
         elif [[ "$line" =~ $UNEXPECTED_RE ]]; then
             fn="${BASH_REMATCH[1]}" out="${BASH_REMATCH[2]}" in="${BASH_REMATCH[3]}"

@@ -250,3 +250,35 @@ void counts_calls(int n)
     }
     printf("%d\n", s);
 }
+
+// Closed forms are reported directly, before (and instead of) the OEIS lookup.
+// EXPECTED-CLOSED: step_by_three s=f(n) f(n) = 3*n + 1
+void step_by_three(int n)
+{
+    int s = 1;
+    for (int i = 0; i < n; i++)
+        s += 3;
+    printf("%d\n", s);
+}
+
+// EXPECTED-CLOSED: cycle_four t=f(n) f(n) = (0 1 2 3)[n mod 4]
+void cycle_four(int n)
+{
+    int t = 0;
+    for (int i = 0; i < n; i++)
+        t = (t + 1) & 3;
+    printf("%d\n", t);
+}
+
+// A loop test that only decides how long the region runs is not an input:
+// j is 0 at the second loop's header whatever n was, so there is no j = f(n)
+// (s, on the other hand, is control-dependent on the first loop).
+// UNEXPECTED-REGION: reset_after_loop j=f(n)
+void reset_after_loop(int n)
+{
+    int s = 0;
+    for (int i = 0; i < n; i++)
+        s += i;
+    for (int j = 0; j < 3; j++)
+        printf("%d %d\n", s, j);
+}

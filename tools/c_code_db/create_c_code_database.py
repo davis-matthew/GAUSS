@@ -1305,7 +1305,7 @@ def process_sequence(entry, cfg, store, out):
                                   RUNTIME_ERROR, SKIPPED_HARD):
         rec["code_path"] = str(write_code(out, entry, code, rec, cfg))
     if cfg.save_logs:
-        write_log(out, entry, log)
+        write_log(cfg.log_dir or Path(out) / "logs", entry, log)
     rec["seconds"] = round(time.time() - started - paused, 2)
     if paused:
         rec["paused_seconds"] = round(paused)
@@ -1361,8 +1361,8 @@ def write_code(out, entry, code, rec, cfg):
     return path
 
 
-def write_log(out, entry, log):
-    d = Path(out) / "logs" / anum_dir(entry.anum)
+def write_log(log_dir, entry, log):
+    d = Path(log_dir) / anum_dir(entry.anum)
     d.mkdir(parents=True, exist_ok=True)
     (d / f"{entry.anum}.json").write_text(json.dumps(log, indent=1))
 
@@ -1483,6 +1483,10 @@ def main(argv=None):
                           "validated or partial sequences (default 3)")
     out.add_argument("--no-logs", dest="save_logs", action="store_false",
                      help="do not keep per-sequence prompt/response logs")
+    out.add_argument("--log-dir", default=None,
+                     help="where the per-sequence logs go (default: OUT/logs); e.g. node-local "
+                          "disk, to be archived afterwards, when the output's filesystem is "
+                          "short on inodes")
     out.add_argument("-q", "--quiet", action="store_true")
 
     llm = ap.add_argument_group("LLM")

@@ -431,6 +431,81 @@ bool isDegenerateSequence(const SEQ &s)
   return false;
 }
 
+// The closed forms a sample can be recognised as without the database:
+// constant, arithmetic (a + d*n) and periodic. Each matches hundreds of OEIS
+// entries up to the matcher's affine rescale, so naming one of them says
+// nothing; the formula itself is the answer. Returns it ("f(n) = 3*n + 1"),
+// or nothing. Undefined samples (inputs that crashed or hung) are skipped:
+// the form must hold at every defined n.
+std::optional<std::string> closedFormOf(const SEQ &s)
+{
+  std::vector<std::pair<long long, long long>> pts;   // (n, f(n))
+  for (size_t i = 0; i < s.size(); i++)
+    if (s[i].has_value())
+      pts.emplace_back((long long)i, *s[i]);
+  if (pts.size() < 3)
+    return std::nullopt;
+
+  auto num = [](__int128 x) {
+    std::string out;
+    bool neg = x < 0;
+    unsigned __int128 u = neg ? -(unsigned __int128)x : (unsigned __int128)x;
+    do { out.insert(out.begin(), char('0' + (int)(u % 10))); u /= 10; } while (u);
+    return neg ? "-" + out : out;
+  };
+
+  // constant
+  bool constant = true;
+  for (auto &[n, v] : pts)
+    constant &= v == pts[0].second;
+  if (constant)
+    return "f(n) = " + num(pts[0].second);
+
+  // arithmetic: d from the first two defined points, then checked everywhere
+  __int128 dv = (__int128)pts[1].second - pts[0].second, dn = pts[1].first - pts[0].first;
+  if (dv % dn == 0)
+  {
+    __int128 d = dv / dn, a = (__int128)pts[0].second - d * pts[0].first;
+    bool arithmetic = true;
+    for (auto &[n, v] : pts)
+      arithmetic &= a + d * n == v;
+    if (arithmetic)
+    {
+      std::string f = "f(n) = " + (d == 1 ? std::string("n") : d == -1 ? std::string("-n")
+                                                                       : num(d) + "*n");
+      if (a != 0)
+        f += (a > 0 ? " + " : " - ") + num(a < 0 ? -a : a);
+      return f;
+    }
+  }
+
+  // periodic: the shortest period that repeats at least three times in the
+  // sample, with every residue class seen at least twice
+  for (size_t p = 2; p * 3 <= s.size(); p++)
+  {
+    std::vector<OLL> cls(p);
+    std::vector<int> seen(p, 0);
+    bool periodic = true;
+    for (auto &[n, v] : pts)
+    {
+      OLL &c = cls[n % p];
+      if (c.has_value() && *c != v)
+        periodic = false;
+      c = v;
+      seen[n % p]++;
+    }
+    for (size_t r = 0; r < p && periodic; r++)
+      periodic = seen[r] >= 2;
+    if (!periodic)
+      continue;
+    std::string f = "f(n) = (";
+    for (size_t r = 0; r < p; r++)
+      f += (r ? ", " : "") + num(*cls[r]);
+    return f + ")[n mod " + std::to_string(p) + "]";
+  }
+  return std::nullopt;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 //  REGIONS — int->int pieces of the program, not just whole functions.
 //
@@ -2185,15 +2260,18 @@ static std::vector<int> postDominators(const ICFG &G)
 }
 
 // Backward transfer over one node. With `strong`, a load counts as a use only
-// when its value is needed: it feeds a store to a live variable, a branch, or
-// a value that does -- followed across nodes, into callees through their
+// when its value is needed: it feeds a store to a live variable, a branch the
+// output is control-dependent on (`branchNeeded`; see regionInputs), or a
+// value that does -- followed across nodes, into callees through their
 // parameters, and out of them through their returns. Without it, this is
-// ordinary liveness.
+// ordinary liveness. `relevant` is set when the node does anything the output
+// depends on, which makes the branches it is control-dependent on needed too.
 using NeedSet = DenseSet<std::pair<unsigned, const Instruction *>>;
 using ArgSet = DenseSet<std::pair<unsigned, unsigned>>;
 
 static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &needed,
-                         ArgSet &argNeeded, bool strong, const Summaries &sums)
+                         ArgSet &argNeeded, bool strong, const Summaries &sums,
+                         bool branchNeeded, bool &relevant)
 {
   const unsigned c = G.nodeCtx[n], b = G.nodeBlock[n];
   const Ctx &ctx = G.ctxs[c];
@@ -2233,6 +2311,7 @@ static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &ne
         live.reset(g);
         if (wasLive)
         {
+          relevant = true;
           need(S->getValueOperand());
           need(S->getPointerOperand());
         }
@@ -2256,6 +2335,7 @@ static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &ne
         }
         if (wasLive)
         {
+          relevant = true;
           for (unsigned g : rd)
             live.set(g);
           for (const Value *op : I.operands())
@@ -2270,11 +2350,14 @@ static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &ne
       const CallInst *CI = fi.callAt[b];
       for (unsigned j = 0; j < CI->arg_size(); j++)
         if (!strong || argNeeded.count({ch->second, j}))
+        {
+          relevant = true;
           need(CI->getArgOperand(j));
+        }
       continue;
     }
     bool isNeeded = !strong || needed.count({c, &I}) ||
-                    (I.isTerminator() && !isa<ReturnInst>(I));
+                    (I.isTerminator() && !isa<ReturnInst>(I) && branchNeeded);
     SmallVector<unsigned, 8> reads, writes;
     if (auto *CI = dyn_cast<CallInst>(&I); CI && isRealCall(*CI))
     {
@@ -2285,6 +2368,7 @@ static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &ne
     }
     if (!isNeeded)
       continue;
+    relevant = true;
     for (unsigned g : reads)
       live.set(g);
     if (auto *L = dyn_cast<LoadInst>(&I))
@@ -2304,20 +2388,128 @@ static void transferNode(const ICFG &G, unsigned n, BitVector &live, NeedSet &ne
     live.reset(ctx.varBase, ctx.varBase + fi.vars.size());
 }
 
+// For each node of region R (exit x), the nodes of R whose branch it is
+// control-dependent on: m depends on branch t when one successor of t leads
+// to m on every path to x and another may avoid it (Ferrante, Ottenstein &
+// Warren, over the region's own graph, with x as its exit). Returns nothing
+// when that cannot be decided -- a node that cannot reach x (a dead end or a
+// loop with no way out) leaves post-dominance undefined -- and the caller then
+// treats every branch as needed, as before. Also nothing for a branch it does
+// not understand (anything but br/switch): `opaque` marks those as needed.
+static std::optional<std::vector<SmallVector<unsigned, 4>>>
+regionControlDeps(const ICFG &G, const std::vector<unsigned> &R, const std::vector<int> &pos,
+                  unsigned x, std::vector<char> &opaque)
+{
+  const unsigned K = R.size(), X = K;          // index K stands for x
+  auto idx = [&](unsigned node) { return node == x ? X : (unsigned)pos[node]; };
+
+  // every node must reach x
+  std::vector<SmallVector<unsigned, 2>> rpred(K + 1);
+  for (unsigned i = 0; i < K; i++)
+    for (unsigned s : G.succ[R[i]])
+      rpred[idx(s)].push_back(i);
+  std::vector<char> reaches(K + 1, 0);
+  std::vector<unsigned> work{X};
+  reaches[X] = 1;
+  while (!work.empty())
+  {
+    unsigned k = work.back();
+    work.pop_back();
+    for (unsigned p : rpred[k])
+      if (!reaches[p])
+      {
+        reaches[p] = 1;
+        work.push_back(p);
+      }
+  }
+  for (unsigned i = 0; i < K; i++)
+    if (!reaches[i])
+      return std::nullopt;
+
+  // post-dominator sets, as the greatest fixpoint of pdom(i) = {i} + meet of
+  // its successors' (well defined now that everything reaches x)
+  std::vector<BitVector> pdom(K + 1, BitVector(K + 1, true));
+  pdom[X] = BitVector(K + 1);
+  pdom[X].set(X);
+  for (bool changed = true; changed;)
+  {
+    changed = false;
+    for (unsigned i = K; i-- > 0;)
+    {
+      BitVector p(K + 1, true);
+      for (unsigned s : G.succ[R[i]])
+        p &= pdom[idx(s)];
+      p.set(i);
+      if (p != pdom[i])
+      {
+        pdom[i] = std::move(p);
+        changed = true;
+      }
+    }
+  }
+
+  std::vector<SmallVector<unsigned, 4>> deps(K);
+  opaque.assign(K, 0);
+  for (unsigned t = 0; t < K; t++)
+  {
+    SmallVector<unsigned, 2> succs;
+    for (unsigned s : G.succ[R[t]])
+      if (std::find(succs.begin(), succs.end(), idx(s)) == succs.end())
+        succs.push_back(idx(s));
+    if (succs.size() < 2)
+      continue;                                // no choice made here
+    const Instruction *T = G.fnOf(G.nodeCtx[R[t]]).blocks[G.nodeBlock[R[t]]]->getTerminator();
+    if (!isa<BranchInst>(T) && !isa<SwitchInst>(T))
+    {
+      opaque[t] = 1;                           // not understood: always needed
+      continue;
+    }
+    BitVector strict = pdom[t];
+    strict.reset(t);
+    BitVector dep(K + 1);
+    for (unsigned s : succs)
+      dep |= pdom[s];
+    dep.reset(strict);
+    dep.reset(X);
+    for (unsigned m : dep.set_bits())
+      deps[m].push_back(t);
+  }
+  return deps;
+}
+
 // Variables whose value on entry to the region can reach output `v` at the
 // exit. R[0] is the entry; pos maps a node to its index in R.
+//
+// With `strong`, a branch is needed only when the output is control-dependent
+// on it: when some node doing something the output depends on (a store to a
+// live variable, a needed value, a needed branch) is control-dependent on it.
+// A loop's exit test that only decides how long the region runs, not what it
+// leaves in v, then contributes no inputs -- `for (i < n) ...; v = 0;` is not
+// v = f(n). Where control dependence cannot be decided, every branch counts.
 static BitVector regionInputs(const ICFG &G, const std::vector<unsigned> &R,
                               const std::vector<int> &pos, unsigned x, unsigned v,
                               bool strong, const Summaries &sums)
 {
-  std::vector<BitVector> in(R.size(), BitVector(G.V));
+  const unsigned K = R.size();
+  std::vector<char> opaque;
+  std::optional<std::vector<SmallVector<unsigned, 4>>> deps;
+  if (strong)
+    deps = regionControlDeps(G, R, pos, x, opaque);
+  // without control dependence (not strong, or undecidable): every branch
+  std::vector<char> branchNeeded(K, deps ? 0 : 1);
+  if (deps)
+    for (unsigned t = 0; t < K; t++)
+      branchNeeded[t] = opaque[t];
+  std::vector<char> relevant(K, 0);
+
+  std::vector<BitVector> in(K, BitVector(G.V));
   NeedSet needed;
   ArgSet argNeeded;
   for (bool changed = true; changed;)
   {
     changed = false;
     size_t facts = needed.size() + argNeeded.size();
-    for (size_t i = R.size(); i-- > 0;)
+    for (size_t i = K; i-- > 0;)
     {
       BitVector live(G.V);
       for (unsigned s : G.succ[R[i]])
@@ -2327,7 +2519,13 @@ static BitVector regionInputs(const ICFG &G, const std::vector<unsigned> &R,
         else
           live |= in[pos[s]];
       }
-      transferNode(G, R[i], live, needed, argNeeded, strong, sums);
+      bool rel = false;
+      transferNode(G, R[i], live, needed, argNeeded, strong, sums, branchNeeded[i], rel);
+      if (rel && !relevant[i])
+      {
+        relevant[i] = 1;
+        changed = true;
+      }
       if (live != in[i])
       {
         in[i] = std::move(live);
@@ -2336,6 +2534,15 @@ static BitVector regionInputs(const ICFG &G, const std::vector<unsigned> &R,
     }
     if (needed.size() + argNeeded.size() != facts)
       changed = true;
+    if (deps)
+      for (unsigned m = 0; m < K; m++)
+        if (relevant[m])
+          for (unsigned t : (*deps)[m])
+            if (!branchNeeded[t])
+            {
+              branchNeeded[t] = 1;
+              changed = true;
+            }
   }
   return in[0];
 }
@@ -2361,6 +2568,7 @@ struct RegionCandidate
   bool outUnsigned = false;
   std::string wrapper;
   SEQ values;
+  std::string closedForm;                // set instead of matches: see closedFormOf
   std::vector<std::pair<std::string, SequenceTransform>> matches;
 };
 
@@ -2368,7 +2576,7 @@ struct RegionStats
 {
   unsigned functions = 0, optimised = 0, tooLarge = 0, copies = 0, examined = 0, regions = 0;
   unsigned candidates = 0, unbuilt = 0, failed = 0, degenerate = 0;
-  unsigned redundant = 0, matched = 0, unmatched = 0, linear = 0;
+  unsigned redundant = 0, matched = 0, unmatched = 0, linear = 0, closed = 0;
 };
 
 // A copy's position below `top`, by the call blocks leading to it, so the same
@@ -3131,6 +3339,8 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
   for (const OLL &x : c.values)
     std::cout << " " << (x.has_value() ? std::to_string(*x) : std::string("-"));
   std::cout << "\n";
+  if (!c.closedForm.empty())
+    std::cout << "  Matches " << c.closedForm << "\n";
   for (size_t i = 0; i < c.matches.size() && i < REGION_SHOW_MATCHES; i++)
   {
     const auto &[id, tr] = c.matches[i];
@@ -3146,6 +3356,12 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
   // one machine-readable line
   std::cout << "REGION," << irFile << "," << c.topFunc << "," << c.where << ","
             << c.outName << "," << c.inName;
+  if (!c.closedForm.empty())
+  {
+    std::string f = c.closedForm;          // the line is comma-separated
+    f.erase(std::remove(f.begin(), f.end(), ','), f.end());
+    std::cout << ",closed " << f;
+  }
   for (const auto &[id, tr] : c.matches)
     std::cout << "," << id << " " << tr;
   std::cout << "\n";
@@ -3165,6 +3381,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
   }
   const bool strict = getenv("OEIS_REGION_STRICT") != nullptr;
   const bool keepTrivial = getenv("OEIS_REGION_KEEP_TRIVIAL") != nullptr;
+  const bool noClosedForm = getenv("OEIS_REGION_NO_CLOSED_FORM") != nullptr;
   const bool allowLinear = getenv("OEIS_REGION_ALLOW_LINEAR") != nullptr;
   unsigned depth = REGION_DEFAULT_DEPTH;
   if (const char *d = getenv("OEIS_REGION_DEPTH"))
@@ -3279,7 +3496,12 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
       st.failed++;
       continue;
     }
-    if (!keepTrivial && isDegenerateSequence(c.values))
+    // Constant, arithmetic or periodic: report the closed form and skip the
+    // database lookup (OEIS_REGION_NO_CLOSED_FORM=1 restores the lookup).
+    if (!noClosedForm)
+      if (auto f = closedFormOf(c.values))
+        c.closedForm = *f;
+    if (c.closedForm.empty() && !keepTrivial && isDegenerateSequence(c.values))
     {
       st.degenerate++;
       continue;
@@ -3333,6 +3555,8 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     for (size_t i; (i = nextCand++) < kept.size();)
     {
       RegionCandidate &c = *kept[i];
+      if (!c.closedForm.empty())
+        continue;
       for (const auto *entry : db)
       {
         int maxOffset = std::max(REGION_SAMPLE_LEN - std::min(2 * SUBSEQUENCE_LEN,
@@ -3356,6 +3580,12 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
   });
   for (RegionCandidate *c : kept)
   {
+    if (!c->closedForm.empty())
+    {
+      st.closed++;
+      printRegion(*c, filename, meta);
+      continue;
+    }
     if (c->matches.empty())
     {
       st.unmatched++;
@@ -3372,7 +3602,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
             << " callee copies (depth " << depth << "), " << st.regions
             << " single-entry/single-exit region(s) of " << st.examined
             << " examined (" << st.linear << " straight-line, skipped), " << st.candidates << " int->int (region, output) pair(s); "
-            << st.matched << " matched, " << st.unmatched << " unmatched, "
+            << st.matched << " matched, " << st.closed << " closed form, " << st.unmatched << " unmatched, "
             << st.degenerate << " degenerate (constant/arithmetic/low-information), "
             << st.redundant << " redundant, " << st.failed
             << " crashed or diverged, " << st.unbuilt << " not extractable"
