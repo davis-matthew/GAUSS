@@ -210,6 +210,9 @@ def core_helpers(uses, min_uses):
 
 # ── THE LIBRARY ────────────────────────────────────────────────────────────
 
+_LOCAL_INCLUDE = re.compile(r'^\s*#\s*include\s*"(\w+)\.h"', re.M)       # in a header
+_UTILS_INCLUDE = re.compile(r'#\s*include\s*"\.\./utils/(\w+)\.h"')      # in a sequence
+
 class HelperLibrary:
     """The utils directory of a database: one header per helper, NAME.h."""
 
@@ -221,10 +224,13 @@ class HelperLibrary:
         self.root.mkdir(parents=True, exist_ok=True)
         self._header_ok = header_ok
         self._thread_lock = threading.Lock()
+        self._cache_lock = threading.Lock()
+        self._known = {}           # name -> (canonical or None, headers it includes)
 
     @contextmanager
     def _locked(self):
-        """Across threads (-j) and processes (shards sharing an output)."""
+        """Across threads (-j) and processes (shards sharing an output). Held
+        only to commit new headers: see extract."""
         with self._thread_lock, open(self.root / ".lock", "w") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
             try:
@@ -252,13 +258,24 @@ class HelperLibrary:
         return sigs
 
     def _registry(self):
-        """name -> canonical definition, for every helper already in the library."""
-        reg = {}
-        for h in self.root.glob("*.h"):
-            for f in top_level_functions(h.read_text(errors="replace")):
-                if f.name == h.stem:
-                    reg[f.name] = canonical(f.text)
-        return reg
+        """name -> (canonical definition, helpers its header includes), for
+        every header in the library; the definition is None when the header
+        holds no function of its name. A header is written once (atomically,
+        see extract) and never changed, so each is read only the first time
+        it is seen: a library of thousands costs a directory listing, not
+        thousands of reads and parses."""
+        with self._cache_lock:
+            for e in os.scandir(self.root):
+                if not e.name.endswith(".h") or e.name[:-2] in self._known:
+                    continue
+                stem = e.name[:-2]
+                text = Path(e.path).read_text(errors="replace")
+                canon = None
+                for f in top_level_functions(text):
+                    if f.name == stem:
+                        canon = canonical(f.text)
+                self._known[stem] = (canon, frozenset(_LOCAL_INCLUDE.findall(text)))
+            return dict(self._known)
 
     @staticmethod
     def _header(func, code, includes, deps, anum):
@@ -271,80 +288,106 @@ class HelperLibrary:
             *[f'#include "{d}.h"' for d in deps], "", *([doc] if doc else []), text, "",
             "#endif", ""])
 
-    def _stage(self, staging, new_headers):
-        """A copy of the library, plus new headers, for trying things out."""
+    def _stage(self, staging, new_headers, uses, known):
+        """A directory standing in for the library, for trying things out: the
+        new headers, plus the library headers they and `uses` (helpers the
+        code includes) need -- transitively, but nothing else."""
         staging.mkdir(parents=True, exist_ok=True)
-        for h in self.root.glob("*.h"):
-            dst = staging / h.name
-            if not dst.is_symlink() and not dst.exists():
-                dst.symlink_to(h)
+        todo = set(uses)
+        for text in new_headers.values():
+            todo |= set(_LOCAL_INCLUDE.findall(text))
+        seen = set()
+        while todo:
+            name = todo.pop()
+            if name in seen or name in new_headers:
+                continue
+            seen.add(name)
+            if name in known:            # a missing one fails the compile, as it should
+                dst = staging / f"{name}.h"
+                if not dst.is_symlink() and not dst.exists():
+                    dst.symlink_to(self.root / f"{name}.h")
+                todo |= known[name][1]
         for name, text in new_headers.items():
             (staging / f"{name}.h").write_text(text)
 
-    def extract(self, code, anum, verify):
+    def extract(self, code, anum, verify, tries=3):
         """Move the helpers of a validated function into the library.
 
         verify(new_code, utils_dir) must compile new_code with utils_dir as
         ../utils and confirm it still gives the validated values. Returns
         (code, helpers it now includes, helpers newly added to the library);
-        the code is unchanged when nothing could be moved."""
+        the code is unchanged when nothing could be moved.
+
+        Everything slow -- compiling headers, re-verifying the function -- is
+        done against a snapshot of the library, without the lock. The lock is
+        taken only to commit: if meanwhile another job added a helper under
+        one of the new names, the whole move is redone against the library as
+        it is now (where that helper may simply be reused), up to `tries`
+        times, after which the helpers stay in place."""
         funcs = [f for f in top_level_functions(code)
                  if f.name not in ("a", "main") and not f.name.startswith("__")]
         if not funcs:
             return code, [], []
         includes = [l.strip() for l in code.splitlines() if re.match(r"\s*#\s*include\s*<", l)]
+        uses = set(_UTILS_INCLUDE.findall(code))
         local = {f.name for f in funcs}
 
-        with self._locked(), tempfile.TemporaryDirectory(prefix="oeis_helpers_") as tmp:
-            reg = self._registry()
-            staging = Path(tmp) / "utils"
-            reused, new, dropped = set(), {}, set()
-            pending = list(funcs)
-            while pending:
-                progress = False
-                for f in list(pending):
-                    calls = _calls(f, local)
-                    if f.name in reg:
-                        # the same helper again: reuse it; a different one by
-                        # that name stays in its file
-                        (reused.add if reg[f.name] == canonical(f.text) else dropped.add)(f.name)
-                    elif calls & dropped:
-                        dropped.add(f.name)          # depends on a helper that stays put
-                    elif calls - reused - set(new):
-                        continue                     # move what it calls first
-                    else:
-                        text = self._header(f, code, includes, sorted(calls), anum)
-                        self._stage(staging, {**new, f.name: text})
-                        if self._header_ok(staging / f"{f.name}.h"):
-                            new[f.name] = text
+        for _ in range(tries):
+            known = self._registry()
+            reg = {n: c for n, (c, _deps) in known.items() if c is not None}
+            with tempfile.TemporaryDirectory(prefix="oeis_helpers_") as tmp:
+                staging = Path(tmp) / "utils"
+                reused, new, dropped = set(), {}, set()
+                pending = list(funcs)
+                while pending:
+                    progress = False
+                    for f in list(pending):
+                        calls = _calls(f, local)
+                        if f.name in reg:
+                            # the same helper again: reuse it; a different one by
+                            # that name stays in its file
+                            (reused.add if reg[f.name] == canonical(f.text) else dropped.add)(f.name)
+                        elif calls & dropped:
+                            dropped.add(f.name)          # depends on a helper that stays put
+                        elif calls - reused - set(new):
+                            continue                     # move what it calls first
                         else:
-                            dropped.add(f.name)
-                    pending.remove(f)
-                    progress = True
-                if not progress:                     # mutual recursion: leave it
-                    break
+                            text = self._header(f, code, includes, sorted(calls), anum)
+                            self._stage(staging, {**new, f.name: text}, uses | reused, known)
+                            if self._header_ok(staging / f"{f.name}.h"):
+                                new[f.name] = text
+                            else:
+                                dropped.add(f.name)
+                        pending.remove(f)
+                        progress = True
+                    if not progress:                     # mutual recursion: leave it
+                        break
 
-            moved = reused | set(new)
-            if not moved:
-                return code, [], []
-            # a new helper takes the comment above it along; a reused one's
-            # comment stays, since there it may as well describe the file
-            new_code = code
-            for f in sorted((f for f in funcs if f.name in moved), key=lambda f: -f.start):
-                cut = f.doc_start if f.name in new else f.start
-                new_code = new_code[:cut] + new_code[f.end:]
-            lines = new_code.split("\n")
-            last_include = max((i for i, l in enumerate(lines)
-                                if re.match(r"\s*#\s*include\b", l)), default=-1)
-            lines[last_include + 1:last_include + 1] = [
-                f'#include "../utils/{name}.h"' for name in sorted(moved)]
-            new_code = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
+                moved = reused | set(new)
+                if not moved:
+                    return code, [], []
+                # a new helper takes the comment above it along; a reused one's
+                # comment stays, since there it may as well describe the file
+                new_code = code
+                for f in sorted((f for f in funcs if f.name in moved), key=lambda f: -f.start):
+                    cut = f.doc_start if f.name in new else f.start
+                    new_code = new_code[:cut] + new_code[f.end:]
+                lines = new_code.split("\n")
+                last_include = max((i for i, l in enumerate(lines)
+                                    if re.match(r"\s*#\s*include\b", l)), default=-1)
+                lines[last_include + 1:last_include + 1] = [
+                    f'#include "../utils/{name}.h"' for name in sorted(moved)]
+                new_code = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip() + "\n"
 
-            self._stage(staging, new)
-            if not verify(new_code, staging):
-                return code, [], []
-            for name, text in new.items():
-                part = self.root / f".{name}.h.tmp"
-                part.write_text(text)
-                os.replace(part, self.root / f"{name}.h")
-            return new_code, sorted(moved), sorted(new)
+                self._stage(staging, new, uses | reused, known)
+                if not verify(new_code, staging):
+                    return code, [], []
+                with self._locked():
+                    if any(name in self._registry() for name in new):
+                        continue                 # taken meanwhile: redo against it
+                    for name, text in new.items():
+                        part = self.root / f".{name}.h.tmp"
+                        part.write_text(text)
+                        os.replace(part, self.root / f"{name}.h")
+                    return new_code, sorted(moved), sorted(new)
+        return code, [], []

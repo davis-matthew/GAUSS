@@ -602,7 +602,6 @@ std::optional<std::string> closedFormOf(const SEQ &s)
 #define REGION_MAX_EXIT_WALK 64        // post-dominators tried as exits per entry
 #define REGION_MAX_FIELDS 64           // scalar fields tracked per object
 #define REGION_MAX_ARRAY 16            // arrays up to this many elements are split
-#define REGION_SHOW_MATCHES 5
 #define REGION_SNIPPET_LINES 12
 
 // One scalar the analysis tracks: a C variable, one field or element of a
@@ -3341,17 +3340,14 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
   std::cout << "\n";
   if (!c.closedForm.empty())
     std::cout << "  Matches " << c.closedForm << "\n";
-  for (size_t i = 0; i < c.matches.size() && i < REGION_SHOW_MATCHES; i++)
+  for (const auto &[id, tr] : c.matches)
   {
-    const auto &[id, tr] = c.matches[i];
     std::cout << "  " << id << " " << tr;
     auto mit = meta.find(id);
     if (mit != meta.end() && !mit->second.desc.empty())
       std::cout << "  " << mit->second.desc;
     std::cout << "\n";
   }
-  if (c.matches.size() > REGION_SHOW_MATCHES)
-    std::cout << "  (+" << c.matches.size() - REGION_SHOW_MATCHES << " more)\n";
 
   // one machine-readable line
   std::cout << "REGION," << irFile << "," << c.topFunc << "," << c.where << ","
