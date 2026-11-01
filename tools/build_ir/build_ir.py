@@ -7,8 +7,9 @@ For each repository URL:
   1. clone it (with submodules) into WORK/<name>/src;
   2. put gllvm's compiler wrappers in charge: a private toolchain directory,
      first on PATH, maps cc/gcc/clang and c++/g++/clang++ to gclang/gclang++,
-     and CC/CXX/CFLAGS/CXXFLAGS are set to match. Every object file the build
-     produces then carries a pointer to its own bitcode;
+     and -- when gflang and LLVM's flang are available -- gfortran/f77/f90/
+     f95/flang to gflang; CC/CXX/FC and their flags are set to match. Every
+     object file the build produces then carries a pointer to its own bitcode;
   3. run Claude Code headless (`claude -p`) in the clone, told to build the
      project with exactly those compilers and to list what it built in
      WORK/<name>/artifacts.txt. (--build-cmd runs a known build command
@@ -59,21 +60,21 @@ DEFAULT_CFLAGS = "-g -O0"
 AGENT_TOOLS = "Bash Read Edit Write Glob Grep"
 
 PROMPT = """\
-Build the C/C++ project in the current directory ({src}).
+Build the {langs} project in the current directory ({src}).
 
 The point of the build is to capture LLVM bitcode for its programs and
 libraries. The compilers are already set up for that, so:
 
-1. Compile ONLY with the compilers already configured: CC={cc} and CXX={cxx}.
-   `cc`, `gcc`, `clang`, `c++`, `g++` and `clang++` on PATH are the same
-   wrappers. Never point the build at another compiler (no absolute paths to
-   /usr/bin/gcc, no CMAKE_C_COMPILER=gcc, no compiler caches such as ccache)
+1. Compile ONLY with the compilers already configured: CC={cc} and CXX={cxx}{fc_note}.
+   `cc`, `gcc`, `clang`, `c++`, `g++` and `clang++`{fc_names} on PATH are the
+   same wrappers. Never point the build at another compiler (no absolute paths
+   to /usr/bin/gcc, no CMAKE_C_COMPILER=gcc, no compiler caches such as ccache)
    and never disable or work around these wrappers.
-2. Keep these flags in effect: CFLAGS="{cflags}" CXXFLAGS="{cflags}". For
-   CMake pass -DCMAKE_BUILD_TYPE= (empty) and
-   -DCMAKE_C_FLAGS="{cflags}" -DCMAKE_CXX_FLAGS="{cflags}"; for autotools
-   pass them to ./configure. Do not enable link-time optimisation (-flto) or
-   build only shared objects when static/executable targets exist.
+2. Keep these flags in effect: CFLAGS="{cflags}" CXXFLAGS="{cflags}"{fflags_note}.
+   For CMake pass -DCMAKE_BUILD_TYPE= (empty) and
+   -DCMAKE_C_FLAGS="{cflags}" -DCMAKE_CXX_FLAGS="{cflags}"{cmake_fflags}; for
+   autotools pass them to ./configure. Do not enable link-time optimisation
+   (-flto) or build only shared objects when static/executable targets exist.
 3. Follow the project's own build instructions (README, INSTALL, CMakeLists.txt,
    Makefile, configure, meson.build, ...). Build in parallel with -j{jobs}.
    Build the main programs and libraries; tests and examples are optional,
@@ -133,18 +134,25 @@ def llvm_bindir(arg):
              "(pass --llvm-bin, or put llvm-config on PATH)")
 
 
-def make_toolchain(dirpath, gclang, gclangxx):
-    """cc/gcc/clang -> gclang and c++/g++/clang++ -> gclang++, first on PATH."""
+FORTRAN_NAMES = ("gfortran", "f77", "f90", "f95", "flang", "flang-new")
+
+
+def make_toolchain(dirpath, gclang, gclangxx, gflang=None):
+    """cc/gcc/clang -> gclang, c++/g++/clang++ -> gclang++ and, given gflang,
+    the Fortran compiler names -> gflang, first on PATH."""
     dirpath.mkdir(parents=True, exist_ok=True)
-    for name, target in [("cc", gclang), ("gcc", gclang), ("clang", gclang),
-                         ("c++", gclangxx), ("g++", gclangxx), ("clang++", gclangxx)]:
+    pairs = [("cc", gclang), ("gcc", gclang), ("clang", gclang),
+             ("c++", gclangxx), ("g++", gclangxx), ("clang++", gclangxx)]
+    if gflang:
+        pairs += [(name, gflang) for name in FORTRAN_NAMES]
+    for name, target in pairs:
         link = dirpath / name
         if link.is_symlink() or link.exists():
             link.unlink()
         link.symlink_to(target)
 
 
-def build_env(toolchain, llvm_bin, gclang, gclangxx, cflags):
+def build_env(toolchain, llvm_bin, gclang, gclangxx, cflags, gflang=None):
     env = dict(os.environ)
     env["PATH"] = f"{toolchain}{os.pathsep}{env.get('PATH', '')}"
     env.update({
@@ -155,6 +163,9 @@ def build_env(toolchain, llvm_bin, gclang, gclangxx, cflags):
         "LLVM_COMPILER_PATH": llvm_bin,
         "WLLVM_OUTPUT_LEVEL": "ERROR",
     })
+    if gflang:
+        env.update({"FC": gflang, "F77": gflang, "F90": gflang,
+                    "FFLAGS": cflags, "FCFLAGS": cflags})
     return env
 
 
@@ -186,7 +197,13 @@ def run_group(cmd, timeout, **kw):
 
 
 def run_agent(cfg, src, work, env, manifest, transcript):
+    fc = env.get("FC")
     prompt = PROMPT.format(src=src, cc=env["CC"], cxx=env["CXX"], cflags=env["CFLAGS"],
+                           langs="C/C++/Fortran" if fc else "C/C++",
+                           fc_note=f" and FC={fc} (Fortran)" if fc else "",
+                           fc_names=", " + ", ".join(f"`{n}`" for n in FORTRAN_NAMES) if fc else "",
+                           fflags_note=f' FFLAGS="{env["CFLAGS"]}" FCFLAGS="{env["CFLAGS"]}"' if fc else "",
+                           cmake_fflags=f' -DCMAKE_Fortran_FLAGS="{env["CFLAGS"]}"' if fc else "",
                            jobs=cfg.jobs, deps=work / "deps", work=work, manifest=manifest)
     cmd = [cfg.claude_path, "-p", "--output-format", "stream-json", "--verbose",
            "--allowedTools", AGENT_TOOLS]
@@ -313,8 +330,9 @@ def process(url, cfg, tools):
                                       capture_output=True, text=True).stdout.strip()
 
     toolchain = work / "toolchain"
-    make_toolchain(toolchain, tools["gclang"], tools["gclang++"])
-    env = build_env(toolchain, tools["llvm_bin"], tools["gclang"], tools["gclang++"], cfg.cflags)
+    make_toolchain(toolchain, tools["gclang"], tools["gclang++"], tools.get("gflang"))
+    env = build_env(toolchain, tools["llvm_bin"], tools["gclang"], tools["gclang++"], cfg.cflags,
+                    tools.get("gflang"))
     if manifest.exists():
         manifest.unlink()
 
@@ -370,6 +388,10 @@ def main(argv=None):
     tools = {t: which_or_die(t, "go install github.com/SRI-CSL/gllvm/cmd/...@latest")
              for t in ("gclang", "gclang++", "get-bc")}
     tools["llvm_bin"] = llvm_bindir(cfg.llvm_bin)
+    # Fortran is optional: wrapped only when gflang and LLVM's flang both exist
+    if shutil.which("gflang") and (Path(tools["llvm_bin"]) / "flang").is_file():
+        tools["gflang"] = str(Path(shutil.which("gflang")).resolve())
+    log(f"Fortran: {'gflang -> ' + tools['llvm_bin'] + '/flang' if 'gflang' in tools else 'not wrapped'}")
     if not cfg.build_cmd:
         cfg.claude_path = which_or_die(cfg.claude_path,
                                        "install Claude Code, or pass --claude-path")

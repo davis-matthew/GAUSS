@@ -53,6 +53,8 @@
 #include <sys/types.h>
 #include <signal.h>
 #include <poll.h>
+#include <malloc.h>
+#include <sys/mman.h>
 #include <cstring>
 #include <atomic>
 #include <functional>
@@ -113,19 +115,38 @@ class SequenceTransform
       long long den;
       long long b;
 
-      SequenceTransform(int t_offset, long long resultA, long long resultB, long long targetA, long long targetB) : offset(t_offset)
+      // The transform through two points, or nothing if num, den or b does not
+      // fit in 64 bits. Computed in 128 bits: sampled values (hashes, PRNG
+      // state) are often near the 64-bit limits, and the old 64-bit version
+      // wrapped -- or trapped in idiv on LLONG_MIN / -1, killing the run.
+      static std::optional<SequenceTransform> Through(int t_offset, long long resultA, long long resultB, long long targetA, long long targetB)
       {
-        num = (resultB - resultA);
-        den = (targetB - targetA);
+        __int128 n = (__int128)resultB - resultA;
+        __int128 d = (__int128)targetB - targetA;
+        if (!fits(n) || !fits(d) || n == LLONG_MIN || d == LLONG_MIN)
+          return std::nullopt;
+        long long gcd = std::gcd((long long)n, (long long)d);
+        n /= gcd;
+        d /= gcd;
+        assert(n != 0);
+        assert(d != 0);
+        __int128 b = resultA - ((__int128)targetA * n) / d;
+        if (!fits(b))
+          return std::nullopt;
+        SequenceTransform t(t_offset, 0, 0);
+        t.num = (long long)n;
+        t.den = (long long)d;
+        t.b = (long long)b;
+        return t;
+      }
 
-        long long gcd = std::gcd(num, den);
+      static bool fits(__int128 x) { return x >= LLONG_MIN && x <= LLONG_MAX; }
 
-        num /= gcd;
-        den /= gcd;
-
-        assert(num != 0);
-        assert(den != 0);
-        b = resultA - ((targetA * num) / den);
+      // b + target*num/den without overflow (b, num, den fit in 64 bits, so
+      // the product fits in 127 and the quotient cannot trap)
+      __int128 apply(long long target) const
+      {
+        return b + ((__int128)target * num) / den;
       }
 
       //Special case for constant transform
@@ -177,6 +198,8 @@ class SequenceTransform
 
         if (secondIndex >= left.size() || secondIndex + offset >= right.size()) // both 0
         {
+          if (!fits((__int128)left[firstIndex].value() - right[firstIndex + offset].value()))
+            return std::nullopt;
           return SequenceTransform(offset, left[firstIndex].value(), right[firstIndex + offset].value());
         }
         //No hope of the sequences matching
@@ -187,7 +210,7 @@ class SequenceTransform
 
 
 
-        return SequenceTransform(offset, left[firstIndex].value(), left[secondIndex].value(), right[offset+firstIndex].value(), right[offset + secondIndex].value());
+        return Through(offset, left[firstIndex].value(), left[secondIndex].value(), right[offset+firstIndex].value(), right[offset + secondIndex].value());
       
       }
 
@@ -209,7 +232,7 @@ class SequenceTransform
             {
               bad_count++;
             }
-            else if (results[i].value() != b + ((target[offset + i].value() * num) / den))
+            else if (results[i].value() != apply(target[offset + i].value()))
             {
               return false;
             }
@@ -224,7 +247,7 @@ class SequenceTransform
             {
               bad_count++;
             }
-            else if(results[abo+i].value() != b + ((target[i].value() * num) / den))
+            else if (results[abo+i].value() != apply(target[i].value()))
             {
               return false;
             }
@@ -1505,7 +1528,7 @@ static void buildFnInfo(FnInfo &fi, Function &F)
     o.param = fi.ptrSrc[j].idx;
     o.size = size;
     o.escaped = true;              // the caller sees it after the call
-    const RegionVar &pv = fi.vars[j];
+    const RegionVar pv = fi.vars[j];   // a copy: addObject grows fi.vars
     fi.standIn[o.param] = fi.objs.size();
     addObject(fi, o, leaves, pv.name, pointee, true, pv.isSource, pv.isValue, false);
     fi.ptrSrc.resize(fi.vars.size(), PtrSrc{});
@@ -2856,6 +2879,32 @@ extern "C" void __oeis_region_exit(long long v)
   siglongjmp(g_regionJmp, 1);
 }
 
+// Symbols the module uses but neither it nor this process defines --
+// functions written in assembly (.S files), data from a dropped .incbin --
+// all resolve to one inaccessible page. A region that calls or reads one
+// faults in its sampling child, which costs that input only; without this
+// the first unresolved symbol fails the lookup of every region in the module.
+class TrapPageGenerator : public DefinitionGenerator
+{
+  ExecutorAddr page;
+
+public:
+  TrapPageGenerator()
+  {
+    void *p = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    page = ExecutorAddr::fromPtr(p == MAP_FAILED ? nullptr : p);
+  }
+  Error tryToGenerate(LookupState &, LookupKind, JITDylib &JD, JITDylibLookupFlags,
+                      const SymbolLookupSet &symbols) override
+  {
+    SymbolMap trap;
+    for (const auto &[name, flags] : symbols)
+      if (flags != SymbolLookupFlags::WeaklyReferencedSymbol)   // those stay null
+        trap[name] = {page, JITSymbolFlags::Exported};
+    return JD.define(absoluteSymbols(std::move(trap)));
+  }
+};
+
 // `i64 name(i64 x)`: the region alone, over private copies of the functions
 // whose frames it touches (see the banner). Returns nullptr if anything about
 // the copy does not verify. Must run after debug info is stripped.
@@ -3455,6 +3504,12 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     auto &JD = JIT->getMainJITDylib();
     JD.addGenerator(ExitOnErr(llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
         JIT->getDataLayout().getGlobalPrefix())));
+    JD.addGenerator(std::make_unique<TrapPageGenerator>());
+    // .incbin names a file next to the original source, which is not here;
+    // assembling it would abort the whole run. The symbols it defined fall
+    // through to the trap page instead.
+    if (M->getModuleInlineAsm().find(".incbin") != std::string::npos)
+      M->setModuleInlineAsm("");
     ExitOnErr(JD.define(absoluteSymbols(
         {{JIT->mangleAndIntern("__oeis_region_exit"),
           {ExecutorAddr::fromPtr(&__oeis_region_exit),
@@ -3462,8 +3517,10 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     M->setDataLayout(JIT->getDataLayout());
     ExitOnErr(JIT->addIRModule(llvm::orc::ThreadSafeModule(
         std::move(M), std::make_unique<llvm::LLVMContext>())));
-    for (RegionCandidate &c : cands)
+    std::vector<long long (*)(long long)> entry(cands.size(), nullptr);
+    for (size_t i = 0; i < cands.size(); i++)
     {
+      RegionCandidate &c = cands[i];
       if (c.wrapper.empty())
         continue;
       auto Sym = JIT->lookup(c.wrapper);
@@ -3474,8 +3531,16 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
         st.unbuilt++;
         continue;
       }
-      c.values = sampleRegion(Sym->toPtr<long long (*)(long long)>(), REGION_SAMPLE_LEN);
+      entry[i] = Sym->toPtr<long long (*)(long long)>();
     }
+    // Every sample forks, and fork copies the page tables of every mapped
+    // page. The freed graphs and IR stay mapped in glibc's heap unless handed
+    // back here: on sqlite3 this takes RSS from 4.6 GB to 0.6 GB and sampling
+    // from 1318 s (almost all kernel time) to 124 s.
+    malloc_trim(0);
+    for (size_t i = 0; i < cands.size(); i++)
+      if (entry[i])
+        cands[i].values = sampleRegion(entry[i], REGION_SAMPLE_LEN);
   }
 
   // (3) keep the informative, non-redundant ones
