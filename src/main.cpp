@@ -21,6 +21,8 @@
 #include "llvm/Support/TargetSelect.h"
 #include <llvm/Transforms/Utils/Cloning.h>
 #include "llvm/Analysis/ValueTracking.h"
+#include "llvm/Analysis/CallGraph.h"
+#include "llvm/ADT/SCCIterator.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DebugInfo.h"
 #include "llvm/BinaryFormat/Dwarf.h"
@@ -63,6 +65,8 @@
 #include <set>
 #include <csetjmp>
 #include <iomanip>
+#include <chrono>
+#include <sstream>
 
 // An 8-byte stand-in for std::optional<long long>. A loaded OEIS database is ~12M terms, so
 // the padding alone was 185MB of the 240MB resident set. A sentinel halves
@@ -106,6 +110,28 @@ using namespace llvm;
 using namespace llvm::orc;
 
 static ExitOnError ExitOnErr;
+
+// ── STATISTICS ─────────────────────────────────────────────────────────────
+// OEIS_STATS=<prefix> writes <prefix>.phases.tsv (per module: phase times,
+// memory, counts, environment; key/value lines) and <prefix>.regions.tsv
+// (one row per candidate region, whatever became of it). See writeStats.
+
+static double nowSeconds()
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// a /proc/self/status figure (VmRSS: resident now; VmHWM: peak resident), MB
+static double procStatusMB(const char *key)
+{
+  std::ifstream f("/proc/self/status");
+  for (std::string l; std::getline(f, l);)
+    if (!l.rfind(key, 0))
+      return atof(l.c_str() + strlen(key) + 1) / 1024.0;
+  return -1;
+}
+
+static double g_dbLoadSeconds = 0, g_metaLoadSeconds = 0;
 
 class SequenceTransform
   {
@@ -584,9 +610,12 @@ std::optional<std::string> closedFormOf(const SEQ &s)
 //     through several levels of a recursion. It may not cut an expression in
 //     half (an SSA temporary crossing its boundary), touch memory it cannot
 //     name as a variable, or have side effects other than output. And it must
-//     do something worth recognising: contain a loop, run code in more than one
-//     function, or call a program function (OEIS_REGION_ALLOW_LINEAR=1 also
-//     admits straight-line code within one function).
+//     do something worth recognising once its calls are inlined: contain a
+//     loop, involve a recursive function, or call one that may iterate. Code
+//     that is straight-line after inlining is skipped, whether it sits in one
+//     function or is spread over several (OEIS_REGION_ALLOW_INTERPROC=1 admits
+//     the second kind, OEIS_REGION_ALLOW_LINEAR=1 both). Each report says
+//     which reason applied (see regionKind).
 //
 //   * Inputs and outputs. An output is an int variable the region assigns that
 //     is live at X, in a frame still on the stack there. For each output, its
@@ -1726,6 +1755,7 @@ struct ICFG
   const std::vector<FnInfo> *fns = nullptr;
   const GlobalSet *ro = nullptr;
   const DataLayout *DL = nullptr;
+  const struct CallShape *shape = nullptr;
   std::vector<Ctx> ctxs;
   unsigned N = 0, V = 0;           // nodes = (copy, block); variables = (copy, var)
   std::vector<unsigned> nodeCtx, nodeBlock, varCtx;
@@ -1734,6 +1764,7 @@ struct ICFG
   // per node
   std::vector<char> safe, phi;
   std::vector<char> userCall;      // calls a program function it does not copy
+  std::vector<const Function *> userCallee;   // ... and which one (null if unknown)
   std::vector<char> frameSetup;    // only allocas, parameter spills, a plain branch
   std::vector<BitVector> use, kill, assigned, liveIn;
   std::vector<SmallVector<unsigned, 4>> peers;
@@ -2062,6 +2093,7 @@ static void analyseGraph(ICFG &G, const Summaries &sums)
   G.safe.assign(N, 1);
   G.phi.assign(N, 0);
   G.userCall.assign(N, 0);
+  G.userCallee.assign(N, nullptr);
   G.frameSetup.assign(N, 1);
   G.use.assign(N, BitVector(V));
   G.kill.assign(N, BitVector(V));
@@ -2143,7 +2175,10 @@ static void analyseGraph(ICFG &G, const Summaries &sums)
         SmallVector<unsigned, 8> reads, writes;
         callEffects(G, c, *CI, sums, reads, writes);
         if (Function *callee = calleeOf(G, c, *CI); callee && !callee->isDeclaration())
+        {
           G.userCall[n] = 1;
+          G.userCallee[n] = callee;
+        }
         for (unsigned g : reads)
           if (!G.kill[n].test(g))
             G.use[n].set(g);
@@ -2510,7 +2545,8 @@ regionControlDeps(const ICFG &G, const std::vector<unsigned> &R, const std::vect
 // v = f(n). Where control dependence cannot be decided, every branch counts.
 static BitVector regionInputs(const ICFG &G, const std::vector<unsigned> &R,
                               const std::vector<int> &pos, unsigned x, unsigned v,
-                              bool strong, const Summaries &sums)
+                              bool strong, const Summaries &sums,
+                              std::vector<char> *relevantOut = nullptr)
 {
   const unsigned K = R.size();
   std::vector<char> opaque;
@@ -2566,6 +2602,8 @@ static BitVector regionInputs(const ICFG &G, const std::vector<unsigned> &R,
               changed = true;
             }
   }
+  if (relevantOut)
+    *relevantOut = std::move(relevant);   // per position in R: see regionKind
   return in[0];
 }
 
@@ -2586,6 +2624,14 @@ struct RegionCandidate
   unsigned top = 0;                      // shallowest frame the extraction builds
   std::vector<std::string> nodeKeys;     // sorted, relative to `top`
   std::string topFunc, where, inName, outName;
+  const char *kind = "";                 // why it qualified: see regionKind
+  const char *outcome = "";              // what became of it: see writeStats
+  unsigned frames = 0;                   // function copies the region runs in
+  int sampleCrashes = 0, sampleTimeouts = 0;   // children lost: see sampleRegion
+  std::vector<double> exec;              // s per input, in the child; -1: no value
+  double sampleWall = 0;                 // s, sampling with forks and pipes
+  double execTotal = 0, execMax = 0;     // s, the region itself, in the child
+  double classifyTime = 0, matchTime = 0;   // s, closed form/degenerate; database
   std::vector<RegionSegment> segments;
   bool outUnsigned = false;
   std::string wrapper;
@@ -2599,6 +2645,14 @@ struct RegionStats
   unsigned functions = 0, optimised = 0, tooLarge = 0, copies = 0, examined = 0, regions = 0;
   unsigned candidates = 0, unbuilt = 0, failed = 0, degenerate = 0;
   unsigned redundant = 0, matched = 0, unmatched = 0, linear = 0, closed = 0;
+  // the filter, by reason. Per region (the whole-region test, see regionKind):
+  // what passed, by tag, and what was skipped as straight-line. Per output
+  // (judged again on what that output depends on): outputs of a passing
+  // region dropped because what qualified it does not feed them, by the
+  // region's tag. (`linear` above is the sum of all the skips, mixing the two.)
+  unsigned regionRecursion = 0, regionLoop = 0, regionIterating = 0;
+  unsigned skipStraight = 0, skipStraightInterproc = 0;
+  unsigned incidentalRecursion = 0, incidentalLoop = 0, incidentalIterating = 0;
 };
 
 // A copy's position below `top`, by the call blocks leading to it, so the same
@@ -2647,44 +2701,172 @@ static std::string segmentWhere(const RegionSegment &s, bool withFile)
   return w;
 }
 
-// Straight-line code inside one function is rarely worth anything: what is
-// worth recognising is a loop, or work spread across calls. So a region must
-// contain a cycle, run code in more than one function copy, or call a program
-// function it does not copy (one below the depth limit, e.g. the next level of
-// a recursion). Merely setting up a callee's frame (allocas and parameter
-// spills) is not running its code, and calls to library maths (`abs`, `pow`)
-// do not count.
-static bool regionIsNonLinear(const ICFG &G, const std::vector<unsigned> &R,
-                              const std::vector<char> &inR)
+// What a call can hide, per function: whether it is recursive (on a cycle of
+// the call graph) and whether it may iterate at all (a loop in its body,
+// recursion, or a call to a function that may iterate). Library functions
+// that are only declared (`abs`, `pow`) do neither.
+struct CallShape
 {
-  const unsigned ce = G.nodeCtx[R[0]];
-  for (unsigned n : R)
-    if ((G.nodeCtx[n] != ce && !G.frameSetup[n]) || G.userCall[n])
-      return true;
-  // a cycle: Kahn's algorithm fails to order every node
-  DenseMap<unsigned, unsigned> indeg;
-  for (unsigned n : R)
-    for (unsigned s : G.succ[n])
-      if (inR[s])
-        indeg[s]++;
-  std::vector<unsigned> ready;
-  for (unsigned n : R)
-    if (!indeg.lookup(n))
-      ready.push_back(n);
-  size_t ordered = 0;
-  while (!ready.empty())
+  DenseSet<const Function *> recursive, iterates;
+};
+
+static CallShape callShapeOf(Module &M)
+{
+  CallShape s;
+  CallGraph CG(M);
+  for (scc_iterator<CallGraph *> I = scc_begin(&CG); !I.isAtEnd(); ++I)   // callees first
   {
-    unsigned n = ready.back();
-    ready.pop_back();
-    ordered++;
-    for (unsigned s : G.succ[n])
-      if (inR[s] && --indeg[s] == 0)
-        ready.push_back(s);
+    const bool rec = I.hasCycle();
+    bool it = rec;
+    for (CallGraphNode *N : *I)
+    {
+      Function *F = N->getFunction();
+      if (!F || F->isDeclaration())
+        continue;
+      for (scc_iterator<Function *> B = scc_begin(F); !it && !B.isAtEnd(); ++B)
+        it = B.hasCycle();
+      for (const auto &edge : *N)
+        if (Function *callee = edge.second->getFunction(); callee && s.iterates.count(callee))
+          it = true;
+    }
+    for (CallGraphNode *N : *I)
+      if (Function *F = N->getFunction(); F && !F->isDeclaration())
+      {
+        if (rec)
+          s.recursive.insert(F);
+        if (it)
+          s.iterates.insert(F);
+      }
   }
-  return ordered != R.size();
+  return s;
+}
+
+// Why a region is worth sampling, judged on the code as if every call in it
+// were inlined: the graph already holds the callees it copies, so a loop
+// inside one is a cycle of the region. In order of preference:
+//   "recursion"          it calls a recursive function (a copy or not), and
+//                        the call returns inside the region
+//   "loop"               it contains a cycle
+//   "iterating-callee"   it calls, without copying, a function that may iterate
+// and otherwise it is straight-line once inlined, which only the env switches
+// admit (see findRegions):
+//   "straight-interproc" ... spread over more than one function
+//   "straight"           ... inside one function
+// Merely setting up a callee's frame (allocas and parameter spills) is not
+// running its code.
+//
+// Without `rel` this judges the whole region: the cheap test every region
+// must pass before its outputs are analysed. With `rel` (per position in R,
+// from regionInputs) only what one output depends on counts, so a loop or call
+// that merely sits between the input and the output does not qualify it:
+// `if (val > 31) val = 31; for (...) factor2 *= 2;` is not a loop for `val`.
+static const char *regionKind(const ICFG &G, const std::vector<unsigned> &R,
+                              const std::vector<char> &inR, unsigned x,
+                              const std::vector<char> *rel = nullptr)
+{
+  auto counts = [&](size_t i) { return !rel || (*rel)[i]; };
+  const unsigned ce = G.nodeCtx[R[0]];
+  bool rec = false, iter = false, inter = false;
+  for (size_t i = 0; i < R.size(); i++)
+  {
+    const unsigned n = R[i];
+    if (counts(i) && G.nodeCtx[n] != ce && !G.frameSetup[n])
+      inter = true;
+    // a call it makes to a copy: recursion only if the call is in the region
+    // and returns inside it. Passing a value back out of a recursive frame,
+    // running a few lines of a function on a call cycle, or passing an
+    // argument into a recursive call and stopping at the callee's entry
+    // (`from = f(other)`, `from` the callee's parameter) is not. With `rel`,
+    // the call counts if it or anything in the callee's frames is relevant:
+    // the call node itself is relevant only when an argument is needed.
+    auto call = G.ctxs[G.nodeCtx[n]].childAt.find(G.nodeBlock[n]);
+    if (call != G.ctxs[G.nodeCtx[n]].childAt.end() && !G.ancestorOrSelf(call->second, G.nodeCtx[x]) &&
+        G.shape->recursive.count(G.fnOf(call->second).F))
+    {
+      bool used = counts(i);
+      for (size_t k = 0; k < R.size() && !used; k++)
+        used = (*rel)[k] && G.ancestorOrSelf(call->second, G.nodeCtx[R[k]]);
+      rec |= used;
+    }
+    if (G.userCall[n] && counts(i))
+    {
+      inter = true;
+      if (const Function *F = G.userCallee[n])
+      {
+        rec |= G.shape->recursive.count(F) > 0;
+        iter |= G.shape->iterates.count(F) > 0;
+      }
+    }
+  }
+  if (rec)
+    return "recursion";
+  bool cycle = false;
+  if (!rel)
+  {
+    // any cycle: Kahn's algorithm fails to order every node
+    DenseMap<unsigned, unsigned> indeg;
+    for (unsigned n : R)
+      for (unsigned s : G.succ[n])
+        if (inR[s])
+          indeg[s]++;
+    std::vector<unsigned> ready;
+    for (unsigned n : R)
+      if (!indeg.lookup(n))
+        ready.push_back(n);
+    size_t ordered = 0;
+    while (!ready.empty())
+    {
+      unsigned n = ready.back();
+      ready.pop_back();
+      ordered++;
+      for (unsigned s : G.succ[n])
+        if (inR[s] && --indeg[s] == 0)
+          ready.push_back(s);
+    }
+    cycle = ordered != R.size();
+  }
+  else
+  {
+    // a relevant node on a cycle of the region (the cycle itself may run
+    // through irrelevant nodes, e.g. the loop test): it reaches itself
+    std::vector<char> seen(G.N, 0);
+    std::vector<unsigned> work;
+    for (size_t i = 0; i < R.size() && !cycle; i++)
+    {
+      if (!(*rel)[i])
+        continue;
+      for (unsigned n : work)
+        seen[n] = 0;
+      work.clear();
+      for (unsigned s : G.succ[R[i]])
+        if (inR[s] && !seen[s])
+        {
+          seen[s] = 1;
+          work.push_back(s);
+        }
+      for (size_t k = 0; k < work.size() && !cycle; k++)
+      {
+        cycle = work[k] == R[i];
+        for (unsigned s : G.succ[work[k]])
+          if (inR[s] && !seen[s])
+          {
+            seen[s] = 1;
+            work.push_back(s);
+          }
+      }
+      for (unsigned n : work)
+        seen[n] = 0;
+    }
+  }
+  if (cycle)
+    return "loop";
+  if (iter)
+    return "iterating-callee";
+  return inter ? "straight-interproc" : "straight";
 }
 
 static void findRegions(const ICFG &G, unsigned graphIdx, bool strict, bool allowLinear,
+                        bool allowInterproc,
                         const Summaries &sums, RegionStats &st,
                         std::unordered_set<std::string> &seen,
                         std::vector<RegionCandidate> &out)
@@ -2743,11 +2925,20 @@ static void findRegions(const ICFG &G, unsigned graphIdx, bool strict, bool allo
       if (!ok)
         continue;
       st.regions++;
-      if (!allowLinear && !regionIsNonLinear(G, R, inR))
+      const char *kind = regionKind(G, R, inR, x);
+      const bool straight = !strcmp(kind, "straight"), interproc = !strcmp(kind, "straight-interproc");
+      if ((straight || interproc) && !allowLinear && !(interproc && allowInterproc))
       {
         st.linear++;
+        (straight ? st.skipStraight : st.skipStraightInterproc)++;
         continue;
       }
+      if (!strcmp(kind, "recursion"))
+        st.regionRecursion++;
+      else if (!strcmp(kind, "loop"))
+        st.regionLoop++;
+      else if (!strcmp(kind, "iterating-callee"))
+        st.regionIterating++;
 
       const unsigned cx = G.nodeCtx[x];
       BitVector assigned(G.V);
@@ -2769,7 +2960,8 @@ static void findRegions(const ICFG &G, unsigned graphIdx, bool strict, bool allo
           continue;
         for (unsigned i = 0; i < R.size(); i++)
           pos[R[i]] = i;
-        BitVector ins = regionInputs(G, R, pos, x, v, !strict, sums);
+        std::vector<char> relevant;
+        BitVector ins = regionInputs(G, R, pos, x, v, !strict, sums, &relevant);
         for (unsigned n : R)
           pos[n] = -1;
         for (unsigned g : ins.set_bits())
@@ -2780,6 +2972,21 @@ static void findRegions(const ICFG &G, unsigned graphIdx, bool strict, bool allo
         const unsigned u = ins.find_first();
         if (!G.var(u).isInt || !(G.var(u).isSource || G.var(u).isValue))
           continue;
+        // judged again on only what this output depends on
+        const char *okind = regionKind(G, R, inR, x, &relevant);
+        const bool ostraight = !strcmp(okind, "straight"),
+                   ointerproc = !strcmp(okind, "straight-interproc");
+        if ((ostraight || ointerproc) && !allowLinear && !(ointerproc && allowInterproc))
+        {
+          st.linear++;
+          if (!strcmp(kind, "recursion"))
+            st.incidentalRecursion++;
+          else if (!strcmp(kind, "loop"))
+            st.incidentalLoop++;
+          else if (!strcmp(kind, "iterating-callee"))
+            st.incidentalIterating++;
+          continue;
+        }
 
         // the shallowest frame involved: every frame the region runs in, the
         // input's and output's, and those its pointers point into
@@ -2818,6 +3025,8 @@ static void findRegions(const ICFG &G, unsigned graphIdx, bool strict, bool allo
           continue;                // the same region, found in another copy
 
         cand.graph = graphIdx;
+        cand.kind = okind;
+        cand.frames = frames.size();
         cand.nodes = R;
         cand.entry = e;
         cand.exit = x;
@@ -3285,9 +3494,17 @@ static void pruneModuleTo(Module &M, const std::vector<Function *> &roots)
 // A crash or hang costs only the input that caused it: sampling resumes from
 // the next input in a fresh child. An input for which the region's exit is
 // never reached stays undefined.
-static SEQ sampleRegion(long long (*FP)(long long), int len)
+struct SampleTimes
+{
+  int crashes = 0, timeouts = 0;         // children lost: died, or no value in time
+  double execTotal = 0, execMax = 0;     // s, measured in the child per input
+  std::vector<double> exec;              // s per input; -1 where no value came back
+};
+
+static SEQ sampleRegion(long long (*FP)(long long), int len, SampleTimes &times)
 {
   SEQ out(len);
+  times.exec.assign(len, -1);
   int next = 0, failures = 0;
   while (next < len && failures < REGION_MAX_FAILURES)
   {
@@ -3308,12 +3525,16 @@ static SEQ sampleRegion(long long (*FP)(long long), int len)
       close(fd[0]);
       for (long long k = next; k < len; k++)   // not modified between setjmp and longjmp
       {
-        long long v = OptI64::NONE;
+        long long rec[2] = {OptI64::NONE, 0};   // value, ns spent in the region
+        timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
         if (sigsetjmp(g_regionJmp, 1) == 0)
           FP(k);                   // returns only if X was never reached
         else
-          v = g_regionValue;
-        if (write(fd[1], &v, sizeof v) != sizeof v)
+          rec[0] = g_regionValue;
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        rec[1] = (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+        if (write(fd[1], rec, sizeof rec) != sizeof rec)
           break;
       }
       _exit(0);
@@ -3324,14 +3545,23 @@ static SEQ sampleRegion(long long (*FP)(long long), int len)
     while (next + got < len)
     {
       pollfd p{fd[0], POLLIN, 0};
-      long long v;
-      if (poll(&p, 1, REGION_SAMPLE_TIMEOUT_MS) <= 0 ||
-          read(fd[0], &v, sizeof v) != sizeof v)
+      long long rec[2];
+      if (poll(&p, 1, REGION_SAMPLE_TIMEOUT_MS) <= 0)
       {
-        failed = true;             // timed out, or the child died
+        failed = true;             // no value in time: a hang (or a very slow input)
+        times.timeouts++;
         break;
       }
-      out[next + got] = v;
+      if (read(fd[0], rec, sizeof rec) != sizeof rec)
+      {
+        failed = true;             // end of pipe: the child died
+        times.crashes++;
+        break;
+      }
+      out[next + got] = rec[0];
+      times.exec[next + got] = rec[1] * 1e-9;
+      times.execTotal += rec[1] * 1e-9;
+      times.execMax = std::max(times.execMax, rec[1] * 1e-9);
       got++;
     }
     kill(pid, SIGKILL);
@@ -3343,6 +3573,27 @@ static SEQ sampleRegion(long long (*FP)(long long), int len)
     next += got + 1;               // that input stays undefined
   }
   return out;
+}
+
+// The sampling harness's own cost per input -- sigsetjmp saving the signal
+// mask, the region exit's siglongjmp restoring it, two clock reads -- timed on
+// an empty region exactly as a real one is: the median of many. The per-input
+// times in the stats include it (and the first input of each child also pays
+// for its copy-on-write page faults).
+static long long execFloorNs()
+{
+  std::vector<long long> t(1001);
+  for (long long &ns : t)
+  {
+    timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (sigsetjmp(g_regionJmp, 1) == 0)
+      __oeis_region_exit(0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    ns = (t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+  }
+  std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
+  return t[t.size() / 2];
 }
 
 // ── DRIVER ─────────────────────────────────────────────────────────────────
@@ -3366,7 +3617,8 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
                         const std::unordered_map<std::string, SeqMeta> &meta)
 {
   std::cout << "\n" << c.where << ": " << c.outName << " = f(" << c.inName << ")   ["
-            << c.nodes.size() << " node" << (c.nodes.size() == 1 ? "" : "s") << "]\n";
+            << c.nodes.size() << " node" << (c.nodes.size() == 1 ? "" : "s") << ", " << c.kind
+            << "]\n";
   for (const RegionSegment &s : c.segments)
   {
     if (!s.lo || s.file.empty())
@@ -3400,7 +3652,7 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
 
   // one machine-readable line
   std::cout << "REGION," << irFile << "," << c.topFunc << "," << c.where << ","
-            << c.outName << "," << c.inName;
+            << c.outName << "," << c.inName << "," << c.kind;
   if (!c.closedForm.empty())
   {
     std::string f = c.closedForm;          // the line is comma-separated
@@ -3412,10 +3664,147 @@ static void printRegion(const RegionCandidate &c, const std::string &irFile,
   std::cout << "\n";
 }
 
+// Phase times and memory, in order, for <prefix>.phases.tsv.
+struct PhaseLog
+{
+  std::vector<std::pair<std::string, std::string>> kv;
+  double last = nowSeconds();
+  template <class T> void put(const std::string &k, const T &v)
+  {
+    std::ostringstream o;
+    o << v;
+    kv.emplace_back(k, o.str());
+  }
+  // time since the previous mark, as <name>_s, and resident memory now
+  void mark(const std::string &name)
+  {
+    double t = nowSeconds();
+    put(name + "_s", t - last);
+    put("rss_after_" + name + "_mb", procStatusMB("VmRSS:"));
+    last = t;
+  }
+};
+
+static std::string tsvField(std::string s)
+{
+  for (char &ch : s)
+    if (ch == '\t' || ch == '\n')
+      ch = ' ';
+  return s;
+}
+
+// <prefix>.phases.tsv: `key<TAB>value` lines. <prefix>.regions.tsv: one row
+// per candidate region (an int->int (region, output) pair with one input):
+// its tag and place, how long sampling took -- wall time with forks, and the
+// region's own time measured in the child (total and slowest of the inputs) --
+// how long closed-form/degenerate classification and the database search took,
+// and its outcome: unbuilt (could not be extracted or JIT'd), failed (fewer
+// than MIN_MATCH_TERMS defined samples), degenerate, redundant (the same
+// values from a tighter or identical region), closed, matched or unmatched.
+static void writeStats(const std::string &prefix, PhaseLog &ph, const RegionStats &st,
+                       const std::vector<RegionCandidate> &cands)
+{
+  ph.put("functions", st.functions);
+  ph.put("functions_too_large", st.tooLarge);
+  ph.put("callee_copies", st.copies);
+  ph.put("sese_examined", st.examined);
+  ph.put("sese_regions", st.regions);
+  ph.put("skipped_straight_line", st.linear);
+  ph.put("regions_recursion", st.regionRecursion);
+  ph.put("regions_loop", st.regionLoop);
+  ph.put("regions_iterating_callee", st.regionIterating);
+  ph.put("skipped_straight", st.skipStraight);
+  ph.put("skipped_straight_interproc", st.skipStraightInterproc);
+  ph.put("outputs_incidental_recursion", st.incidentalRecursion);
+  ph.put("outputs_incidental_loop", st.incidentalLoop);
+  ph.put("outputs_incidental_iterating_callee", st.incidentalIterating);
+  ph.put("candidates", st.candidates);
+  ph.put("unbuilt", st.unbuilt);
+  ph.put("failed", st.failed);
+  ph.put("degenerate", st.degenerate);
+  ph.put("redundant", st.redundant);
+  ph.put("closed", st.closed);
+  ph.put("matched", st.matched);
+  ph.put("unmatched", st.unmatched);
+  int crashes = 0, timeouts = 0;
+  double execTotal = 0, sampleWall = 0, matchTotal = 0;
+  for (const RegionCandidate &c : cands)
+  {
+    crashes += c.sampleCrashes;
+    timeouts += c.sampleTimeouts;
+    execTotal += c.execTotal;
+    sampleWall += c.sampleWall;
+    matchTotal += c.matchTime;
+  }
+  ph.put("sample_crashes", crashes);
+  ph.put("sample_timeouts", timeouts);
+  ph.put("region_exec_total_s", execTotal);
+  ph.put("sample_wall_sum_s", sampleWall);
+  ph.put("match_cpu_sum_s", matchTotal);
+  ph.put("peak_rss_mb", procStatusMB("VmHWM:"));
+  {
+    std::ofstream f(prefix + ".phases.tsv");
+    for (const auto &[k, v] : ph.kv)
+      f << k << "\t" << tsvField(v) << "\n";
+  }
+  std::ofstream f(prefix + ".regions.tsv");
+  f << "id\tkind\toutcome\tnodes\tframes\tdefined\tsample_crashes\tsample_timeouts"
+       "\tsample_wall_ms\texec_total_us\texec_max_us\texec_ns\tclassify_us\tmatch_ms"
+       "\tn_matches\tbest_match\tclosed_form\ttop_func\tlocation\toutput\tinput\n";
+  for (size_t i = 0; i < cands.size(); i++)
+  {
+    const RegionCandidate &c = cands[i];
+    size_t defined = 0;
+    for (const OLL &x : c.values)
+      defined += x.has_value();
+    std::string best;
+    if (!c.matches.empty())
+    {
+      std::ostringstream o;
+      o << c.matches[0].first << " " << c.matches[0].second;
+      best = o.str();
+    }
+    // per input n = 0, 1, ...: ns spent in the region, '-' where no value came back
+    std::string execNs;
+    for (size_t k = 0; k < c.exec.size(); k++)
+      execNs += (k ? "," : "") + (c.exec[k] < 0 ? std::string("-")
+                                                : std::to_string((long long)(c.exec[k] * 1e9)));
+    f << i << "\t" << c.kind << "\t" << c.outcome << "\t" << c.nodes.size() << "\t" << c.frames
+      << "\t" << defined << "\t" << c.sampleCrashes << "\t" << c.sampleTimeouts << "\t"
+      << c.sampleWall * 1e3 << "\t" << c.execTotal * 1e6 << "\t" << c.execMax * 1e6 << "\t"
+      << execNs << "\t" << c.classifyTime * 1e6 << "\t"
+      << c.matchTime * 1e3 << "\t" << c.matches.size() << "\t" << best << "\t"
+      << tsvField(c.closedForm) << "\t" << tsvField(c.topFunc) << "\t" << tsvField(c.where)
+      << "\t" << tsvField(c.outName) << "\t" << tsvField(c.inName) << "\n";
+  }
+}
+
 void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
                            const std::unordered_map<std::string, SeqMeta> &meta,
                            const std::string &filename)
 {
+  const char *statsPrefix = getenv("OEIS_STATS");
+  PhaseLog ph;
+  ph.put("ir_file", filename);
+  ph.put("llvm_version", LLVM_VERSION_STRING);
+  {
+    char host[256] = "";
+    gethostname(host, sizeof host - 1);
+    ph.put("host", host);
+  }
+  {
+    std::ifstream cpu("/proc/cpuinfo");
+    for (std::string l; std::getline(cpu, l);)
+      if (!l.rfind("model name", 0))
+      {
+        ph.put("cpu_model", l.substr(l.find(':') + 2));
+        break;
+      }
+  }
+  ph.put("db_sequences", raw_sequences.size());
+  ph.put("db_load_s", g_dbLoadSeconds);
+  ph.put("meta_load_s", g_metaLoadSeconds);
+  ph.put("rss_after_db_mb", procStatusMB("VmRSS:"));
   LLVMContext lcx;
   SMDiagnostic err;
   std::unique_ptr<Module> M = parseIRFile(filename, err, lcx);
@@ -3424,17 +3813,21 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     err.print("oeis-regions", errs());
     return;
   }
+  ph.mark("ir_parse");
   const bool strict = getenv("OEIS_REGION_STRICT") != nullptr;
   const bool keepTrivial = getenv("OEIS_REGION_KEEP_TRIVIAL") != nullptr;
   const bool noClosedForm = getenv("OEIS_REGION_NO_CLOSED_FORM") != nullptr;
   const bool allowLinear = getenv("OEIS_REGION_ALLOW_LINEAR") != nullptr;
+  const bool allowInterproc = getenv("OEIS_REGION_ALLOW_INTERPROC") != nullptr;
   unsigned depth = REGION_DEFAULT_DEPTH;
   if (const char *d = getenv("OEIS_REGION_DEPTH"))
     depth = std::max(0, atoi(d));
   RegionStats st;
+  ph.put("call_depth", depth);
 
   // (1) per-function facts, call summaries, then one graph per root function
   GlobalSet ro = readOnlyGlobals(*M);
+  CallShape shape = callShapeOf(*M);
   std::vector<FnInfo> fns;
   DenseMap<const Function *, unsigned> fnIndex;
   const DataLayout &DL = M->getDataLayout();
@@ -3465,14 +3858,16 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     }
     auto G = std::make_unique<ICFG>();
     G->ro = &ro;
+    G->shape = &shape;
     G->DL = &DL;
     buildGraph(*G, fns, fnIndex, r, depth);
     st.copies += G->ctxs.size() - 1;
     analyseGraph(*G, sums);
-    findRegions(*G, graphs.size(), strict, allowLinear, sums, st, seen, cands);
+    findRegions(*G, graphs.size(), strict, allowLinear, allowInterproc, sums, st, seen, cands);
     graphs.push_back(std::move(G));
   }
   st.candidates = cands.size();
+  ph.mark("analysis");
 
   // (2) extract each into its own program, and JIT them together
   StripDebugInfo(*M);
@@ -3488,9 +3883,13 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
       programs.push_back(W);
     }
     else
+    {
       st.unbuilt++;
+      cands[i].outcome = "unbuilt";
+    }
   graphs.clear();                  // the IR they point into is about to be pruned
   fns.clear();
+  ph.mark("extract");
 
   if (!programs.empty())
   {
@@ -3498,8 +3897,14 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     if (verifyModule(*M, &errs()))
     {
       std::cout << "internal error: the extracted regions do not verify\n";
+      if (statsPrefix)
+      {
+        ph.put("error", "extracted regions do not verify");
+        writeStats(statsPrefix, ph, st, cands);
+      }
       return;
     }
+    ph.mark("prune_verify");
     auto JIT = ExitOnErr(LLJITBuilder().create());
     auto &JD = JIT->getMainJITDylib();
     JD.addGenerator(ExitOnErr(llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
@@ -3517,6 +3922,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     M->setDataLayout(JIT->getDataLayout());
     ExitOnErr(JIT->addIRModule(llvm::orc::ThreadSafeModule(
         std::move(M), std::make_unique<llvm::LLVMContext>())));
+    ph.mark("jit_setup");
     std::vector<long long (*)(long long)> entry(cands.size(), nullptr);
     for (size_t i = 0; i < cands.size(); i++)
     {
@@ -3529,6 +3935,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
         std::cout << "Skipping " << c.wrapper << ": " << toString(Sym.takeError()) << "\n";
         c.wrapper.clear();
         st.unbuilt++;
+        c.outcome = "unbuilt";
         continue;
       }
       entry[i] = Sym->toPtr<long long (*)(long long)>();
@@ -3537,10 +3944,24 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     // page. The freed graphs and IR stay mapped in glibc's heap unless handed
     // back here: on sqlite3 this takes RSS from 4.6 GB to 0.6 GB and sampling
     // from 1318 s (almost all kernel time) to 124 s.
+    ph.mark("jit_compile");        // the first lookup compiles the whole module
     malloc_trim(0);
+    ph.mark("trim");
+    ph.put("exec_floor_ns", execFloorNs());
     for (size_t i = 0; i < cands.size(); i++)
       if (entry[i])
-        cands[i].values = sampleRegion(entry[i], REGION_SAMPLE_LEN);
+      {
+        SampleTimes times;
+        double t0 = nowSeconds();
+        cands[i].values = sampleRegion(entry[i], REGION_SAMPLE_LEN, times);
+        cands[i].sampleWall = nowSeconds() - t0;
+        cands[i].sampleCrashes = times.crashes;
+        cands[i].sampleTimeouts = times.timeouts;
+        cands[i].exec = std::move(times.exec);
+        cands[i].execTotal = times.execTotal;
+        cands[i].execMax = times.execMax;
+      }
+    ph.mark("sample");
   }
 
   // (3) keep the informative, non-redundant ones
@@ -3555,15 +3976,20 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     if (defined_values < MIN_MATCH_TERMS)
     {
       st.failed++;
+      c.outcome = "failed";
       continue;
     }
     // Constant, arithmetic or periodic: report the closed form and skip the
     // database lookup (OEIS_REGION_NO_CLOSED_FORM=1 restores the lookup).
+    double t0 = nowSeconds();
     if (!noClosedForm)
       if (auto f = closedFormOf(c.values))
         c.closedForm = *f;
-    if (c.closedForm.empty() && !keepTrivial && isDegenerateSequence(c.values))
+    const bool degenerate = c.closedForm.empty() && !keepTrivial && isDegenerateSequence(c.values);
+    c.classifyTime = nowSeconds() - t0;
+    if (degenerate)
     {
+      c.outcome = "degenerate";
       st.degenerate++;
       continue;
     }
@@ -3597,6 +4023,29 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     else
       kept.push_back(c);
   }
+  // The same source region reached from different roots: a small function is
+  // copied into every caller's graph, so each caller finds it again, with the
+  // input in the caller's frame (`std::_Construct`'s `__args` vs.
+  // `new_allocator::construct`'s). Identical to a reader -- same lines, same
+  // names, same values -- so it is reported once, for the smallest copy.
+  {
+    std::map<std::string, RegionCandidate *> shown;
+    for (RegionCandidate *c : kept)
+    {
+      std::string key = c->where + '\x1f' + c->inName + '\x1f' + c->outName;
+      for (const OLL &x : c->values)
+        key += '\x1f' + (x.has_value() ? std::to_string(*x) : std::string("-"));
+      auto [it, fresh] = shown.emplace(key, c);
+      if (!fresh && c->nodes.size() < it->second->nodes.size())
+        it->second = c;
+    }
+    st.redundant += kept.size() - shown.size();
+    kept.clear();
+    for (auto &[key, c] : shown)
+      kept.push_back(c);
+  }
+
+  ph.mark("filter");
 
   // (4) match against the database, one candidate per thread at a time
   std::vector<const std::pair<const std::string, SEQ> *> db;
@@ -3618,6 +4067,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
       RegionCandidate &c = *kept[i];
       if (!c.closedForm.empty())
         continue;
+      double t0 = nowSeconds();
       for (const auto *entry : db)
       {
         int maxOffset = std::max(REGION_SAMPLE_LEN - std::min(2 * SUBSEQUENCE_LEN,
@@ -3627,6 +4077,7 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
           c.matches.emplace_back(entry->first, *tr);
       }
       std::sort(c.matches.begin(), c.matches.end(), IsBetterMatch);
+      c.matchTime = nowSeconds() - t0;
     }
   };
   std::vector<std::thread> pool;
@@ -3634,6 +4085,9 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     pool.emplace_back(worker);
   for (std::thread &t : pool)
     t.join();
+  ph.put("db_eligible", db.size());
+  ph.put("match_threads", nthreads);
+  ph.mark("match");
 
   // (5) report, in source order
   std::sort(kept.begin(), kept.end(), [](const RegionCandidate *a, const RegionCandidate *b) {
@@ -3644,19 +4098,25 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
     if (!c->closedForm.empty())
     {
       st.closed++;
+      c->outcome = "closed";
       printRegion(*c, filename, meta);
       continue;
     }
     if (c->matches.empty())
     {
       st.unmatched++;
+      c->outcome = "unmatched";
       if (getenv("OEIS_VERBOSE"))
         printRegion(*c, filename, meta);
       continue;
     }
     st.matched++;
+    c->outcome = "matched";
     printRegion(*c, filename, meta);
   }
+  for (RegionCandidate &c : cands)
+    if (!*c.outcome)
+      c.outcome = c.wrapper.empty() ? "unbuilt" : "redundant";
 
   std::cout << "\n" << st.functions << " function(s) as roots (" << st.optimised
             << " optimised, brought back to variable form), " << st.copies
@@ -3671,6 +4131,10 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
             << ".\n";
   if (st.candidates == 0)
     std::cout << "(Compile with -g so regions can be named in terms of the source.)\n";
+  std::cout.flush();
+  ph.mark("report");
+  if (statsPrefix)
+    writeStats(statsPrefix, ph, st, cands);
 }
 
 void initializeLLVM() {
@@ -3837,7 +4301,11 @@ int main(int argc, char* argv[])
   }
 
   initializeLLVM();
+  double t0 = nowSeconds();
   std::unordered_map<std::string, SEQ> raw_sequences = importRawSequences(*seq_filename);
+  g_dbLoadSeconds = nowSeconds() - t0;
+  t0 = nowSeconds();
   std::unordered_map<std::string, SeqMeta> meta = importSequenceMeta(*meta_filename);
+  g_metaLoadSeconds = nowSeconds() - t0;
   ProcessFileForRegions(raw_sequences, meta, *ir_filename);
 }

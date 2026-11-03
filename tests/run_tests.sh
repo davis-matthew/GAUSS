@@ -51,7 +51,7 @@ run() {
     OUTPUT=$(OEIS_VERBOSE=1 OEIS_REGION_KEEP_TRIVIAL=1 "$MAIN" -s "$SEQS" -m "$META" "$IR" 2>&1)
 }
 
-# REGION,<ir>,<function>,<location>,<output>,<input>,<match>,<match>,...
+# REGION,<ir>,<function>,<location>,<output>,<input>,<kind>,<match>,<match>,...
 region_line() {   # function output input
     grep -F "$IR" <<< "$OUTPUT" | awk -F, -v f="$1" -v o="$2" -v i="$3" \
         '$1 == "REGION" && $3 == f && $5 == o && $6 == i'

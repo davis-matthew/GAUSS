@@ -111,6 +111,22 @@ void two_inputs(int a, int b)
     printf("%d\n", r);
 }
 
+// A loop between the input and the output that the output does not depend on
+// (cadical's Options::optimize): v is only clamped, and with inputs 0..23 the
+// clamp never shows, so v = f(n) would read as the identity. The loop is not
+// a reason to report v; it is for f2.
+// UNEXPECTED-REGION: incidental_loop v=f(n)
+void incidental_loop(int n)
+{
+    int v = n;
+    if (v > 31)
+        v = 31;
+    long f2 = 1;
+    for (int i = 0; i < v && f2 <= 1000000000L; i++)
+        f2 *= 2;
+    printf("%d %ld\n", v, f2);
+}
+
 // Reads a mutable global: the global is a hidden input.
 int g_step = 3;
 // UNEXPECTED-REGION: reads_global acc=f(n)
@@ -126,12 +142,13 @@ void reads_global(int n)
 // ── Interprocedural regions ────────────────────────────────────────────────
 
 // Starts in the caller, ends inside the callee: sq = (2n+1)^2, the odd squares.
+// Straight-line once inlined, so not reported unless OEIS_REGION_ALLOW_INTERPROC=1.
 static void show(int k)
 {
     int sq = k * k;
     printf("%d\n", sq);
 }
-// EXPECTED-REGION: caller_into_callee show[1]::sq=f(n) A016754
+// UNEXPECTED-REGION: caller_into_callee show[1]::sq=f(n)
 void caller_into_callee(int n)
 {
     int m = 2 * n + 1;
@@ -139,14 +156,15 @@ void caller_into_callee(int n)
 }
 
 // Starts inside the callee, ends in the caller: z is dead, so only x reaches
-// s = x^3. No region of either function alone has a single input.
+// s = x^3. No region of either function alone has a single input. Straight-line
+// once inlined, so not reported unless OEIS_REGION_ALLOW_INTERPROC=1.
 static int bump(int x, int y)
 {
     int z = x * y;
     int w = x * x * x;
     return w + 1;
 }
-// EXPECTED-REGION: callee_into_caller s=f(bump[1]::x) A000578
+// UNEXPECTED-REGION: callee_into_caller s=f(bump[1]::x)
 void callee_into_caller(int a, int b)
 {
     int r = bump(a, b);
@@ -200,13 +218,14 @@ void use_apply(int n)
     printf("%d\n", r);
 }
 
-// The helper prints on every call; output is ignored, so the call is fine.
+// The helper prints on every call; output is ignored, so the call is fine. But
+// it is straight-line once inlined: not reported unless OEIS_REGION_ALLOW_INTERPROC=1.
 static int noisy_sq(int v)
 {
     printf("%d\n", v);
     return v * v;
 }
-// EXPECTED-REGION: calls_noisy q=f(n) A002522
+// UNEXPECTED-REGION: calls_noisy q=f(n)
 void calls_noisy(int n)
 {
     int q = noisy_sq(n) + 1;
