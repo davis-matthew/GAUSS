@@ -1,12 +1,27 @@
-# SLOANE
+# GAUSS
 
-**S**equence **L**ifting via **O**EIS **A**lignment of **N**ative **E**xecutions
+**G**enerating **A**lgebraic closed forms **U**sing **S**equence **S**earch
 
-SLOANE finds the pieces of a compiled C or C++ program that compute an integer
-sequence, runs them, and names the sequence from the
-[OEIS](https://oeis.org) that they compute. A loop that turns out to be
-"the centered icosahedral numbers" can be replaced by the closed form the OEIS
-gives for them, or checked against it.
+Scientific software is full of integer arithmetic written as loops: chemistry
+codes count lattice points and enumerate neighbor shells, finite-element and
+mesh codes size buffers for triangular or tetrahedral index spaces, and
+statistics codes compute binomial coefficients and figurate numbers. These
+loops follow directly from the math and are easy to write, but many take
+polynomial time or worse to compute something that has a closed form.
+
+Compilers catch only some of them. Scalar evolution finds closed forms for
+the induction variables of a single loop nest, and loop idiom recognition
+replaces a small, fixed set of patterns (`memset`, `popcount`) with
+intrinsics. Neither works across function calls or through recursion.
+
+GAUSS uses the [OEIS](https://oeis.org) instead. It finds regions of a
+compiled C, C++ or Fortran program whose integer output depends on one integer
+input, runs each region on its first few inputs, and matches the values
+against the OEIS up to an index offset and an affine transform. A region can
+run through calls, deep loop nests and recursion, so GAUSS finds closed forms
+that existing optimizations miss. For each match it suggests a replacement: a
+validated C implementation of the sequence, instantiated at the region's
+integer widths, with the transform applied.
 
 Take this function, after OpenMD's `Icosahedron.cpp`:
 
@@ -19,7 +34,7 @@ int getNpoints(int nshells) {
 }
 ```
 
-SLOANE reports the region through the call into `np()`, in source terms:
+GAUSS reports the region through the call into `np()`, in source terms:
 
 ```
 icosahedron.cpp: Icosahedron::getNpoints():22-24 -> Icosahedron::np():7-19: count = f(nshells)   [26 nodes]
@@ -29,8 +44,13 @@ icosahedron.cpp: Icosahedron::getNpoints():22-24 -> Icosahedron::np():7-19: coun
 ```
 
 `np()` itself is A005901, `10n^2 + 2`; together they are two nested loops that
-compute `(2n+1)(5n^2+5n+3)/3`. Optimizations found this way in real projects
-are listed in [FOUND.md](FOUND.md); this one was merged into OpenMD.
+compute `(2n+1)(5n^2+5n+3)/3`, an O(n^2) loop nest with an O(1) closed form.
+
+On a benchmark assembled from prior work on closed forms and loop invariants
+([benchmarks/](benchmarks/README.md)), GAUSS finds 187 closed forms that none
+of clang `-O3`, CHORA and CRA find. On real scientific software it found 7,158
+regions whose computation can be replaced by a closed form, some of them
+asymptotically faster, such as O(n^3) to O(1).
 
 ## How it works
 
@@ -256,9 +276,9 @@ g++ -std=gnu++17 -I c_database/c/runtime ... -lgmpxx -lgmp     # for the big one
 ## Docker
 
 ```bash
-docker build -t sloane .
-docker run --rm sloane make test
-docker run --rm -e ANTHROPIC_API_KEY=... sloane tools/build_ir/build_ir.py https://github.com/OpenMD/OpenMD
+docker build -t gauss .
+docker run --rm gauss make test
+docker run --rm -e ANTHROPIC_API_KEY=... gauss tools/build_ir/build_ir.py https://github.com/OpenMD/OpenMD
 ```
 
 The image builds LLVM 21 from source, which takes a long time and a lot of
@@ -292,12 +312,3 @@ including the C-code database -- is from [The On-Line Encyclopedia of Integer
 Sequences](https://oeis.org), licensed
 [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/), and anything
 built from it carries that license and attribution.
-
-## Citation
-
-```bibtex
-@misc{sloane,
-  title  = {SLOANE: Sequence Lifting via OEIS Alignment of Native Executions},
-  note   = {to appear}
-}
-```
