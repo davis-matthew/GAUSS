@@ -105,6 +105,9 @@ static_assert(sizeof(OptI64) == 8, "OptI64 must stay 8 bytes to be worth it");
 #define SUBSEQUENCE_LEN 6   // a match must agree on 2x this many terms (fewer
                             // only when one of the sequences is shorter)
 #define MIN_INTERESTING 2
+#ifndef GAUSS_UNFILTERED
+#define GAUSS_UNFILTERED 0   // see the region filters in ProcessFileForRegions
+#endif
 
 using namespace llvm;
 using namespace llvm::orc;
@@ -3815,9 +3818,13 @@ void ProcessFileForRegions(std::unordered_map<std::string, SEQ> &raw_sequences,
   }
   ph.mark("ir_parse");
   const bool strict = getenv("OEIS_REGION_STRICT") != nullptr;
-  const bool keepTrivial = getenv("OEIS_REGION_KEEP_TRIVIAL") != nullptr;
-  const bool noClosedForm = getenv("OEIS_REGION_NO_CLOSED_FORM") != nullptr;
-  const bool allowLinear = getenv("OEIS_REGION_ALLOW_LINEAR") != nullptr;
+  // -DGAUSS_UNFILTERED=1 builds a matcher with every region-side filter off,
+  // for measuring what the filters cost: degenerate samples are looked up,
+  // constant/arithmetic/periodic samples go to the database instead of being
+  // reported as closed forms, and straight-line regions are kept.
+  const bool keepTrivial = GAUSS_UNFILTERED || getenv("OEIS_REGION_KEEP_TRIVIAL") != nullptr;
+  const bool noClosedForm = GAUSS_UNFILTERED || getenv("OEIS_REGION_NO_CLOSED_FORM") != nullptr;
+  const bool allowLinear = GAUSS_UNFILTERED || getenv("OEIS_REGION_ALLOW_LINEAR") != nullptr;
   const bool allowInterproc = getenv("OEIS_REGION_ALLOW_INTERPROC") != nullptr;
   unsigned depth = REGION_DEFAULT_DEPTH;
   if (const char *d = getenv("OEIS_REGION_DEPTH"))

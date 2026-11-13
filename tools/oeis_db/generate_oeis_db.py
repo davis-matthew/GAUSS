@@ -25,6 +25,10 @@ import oeisdata
 # Set to 0 to keep every term.
 MAX_TERMS = 32
 
+# --no-filter: keep every sequence with at least one term (no keyword, length
+# or constant/arithmetic rejection), for measuring what the filters cost.
+NO_FILTER = False
+
 
 def _parse_lines(lines, src):
     try:
@@ -56,10 +60,14 @@ def _parse_lines(lines, src):
         
         seq_keywords = set(seq_keywords)
         
-        if not len(_REJECT_KEYWORDS.intersection(seq_keywords)) == 0 or len(seq_values) < 6:
-            return None
-        if is_trivial_sequence(seq_values):
-            return "TRIVIAL"
+        if NO_FILTER:
+            if not seq_values:
+                return None
+        else:
+            if not len(_REJECT_KEYWORDS.intersection(seq_keywords)) == 0 or len(seq_values) < 6:
+                return None
+            if is_trivial_sequence(seq_values):
+                return "TRIVIAL"
         # Only the leading terms are ever compared (the matcher samples at most
         # a few dozen), and the tail is a large share of the memory a loaded
         # database occupies.
@@ -276,7 +284,13 @@ def process_text(name, text):
 ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[1],
                              formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument("repo", help="a (bare, shallow is enough) clone of oeisdata")
+ap.add_argument("--no-filter", action="store_true",
+                help="keep every sequence: no keyword, length or trivial-sequence filter")
+ap.add_argument("--suffix", default="",
+                help="write raw_sequences<SUFFIX>.bin and sequence_meta<SUFFIX>.tsv")
 args = ap.parse_args()
+NO_FILTER = args.no_filter
+BIN_OUT, META_OUT = "raw_sequences%s.bin" % args.suffix, "sequence_meta%s.tsv" % args.suffix
 
 seq_entries = []
 n_trivial = 0
@@ -292,7 +306,7 @@ for name, text in tqdm(oeisdata.iter_seq(args.repo), desc="Streaming sequences")
 # Descriptions and formulas: their own TAB-separated file, read by the matcher
 # only when given -m.
 n_with_formula = 0
-with open("sequence_meta.tsv", 'w') as out:
+with open(META_OUT, 'w') as out:
     out.write("#a_number\tdescription\tformulas (| separated)\n")
     for name, _values, desc, formulas in seq_entries:
         if formulas:
@@ -305,8 +319,8 @@ print(f"dropped {n_trivial} trivial sequence(s) (constant or constant-difference
       f"kept {len(seq_entries)}")
 
 n_seq, n_terms, n_gaps = write_binary_database(
-    [(name, values) for name, values, _d, _f in seq_entries], "raw_sequences.bin")
-print(f"saved to raw_sequences.bin ({n_seq} sequences, {n_terms} terms, "
+    [(name, values) for name, values, _d, _f in seq_entries], BIN_OUT)
+print(f"saved to {BIN_OUT} ({n_seq} sequences, {n_terms} terms, "
       f"{n_gaps} beyond int64 stored as gaps)")
-print(f"saved to sequence_meta.tsv ({n_with_formula}/{len(seq_entries)} "
+print(f"saved to {META_OUT} ({n_with_formula}/{len(seq_entries)} "
       f"sequences have a usable closed form)")

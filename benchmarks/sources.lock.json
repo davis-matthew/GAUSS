@@ -1,0 +1,18 @@
+{
+  "https://gitlab.com/sosy-lab/benchmarking/sv-benchmarks.git": {
+    "commit": "7eb78380568efdf303baf2d35f62631a7b3a18e9",
+    "dir": "sources/gitlab_com_sosy_lab_benchmarking_sv_benchmarks"
+  },
+  "https://github.com/jbreck/duet-jbreck.git": {
+    "commit": "3bf4aa0c69983d15f199bf02f294d356c354e932",
+    "dir": "sources/github_com_jbreck_duet_jbreck"
+  },
+  "https://github.com/zkincaid/duet.git": {
+    "commit": "5b8630ff276a6b00926039dd606840c7f6cdc926",
+    "dir": "sources/github_com_zkincaid_duet"
+  },
+  "https://github.com/PL-ML/code2inv.git": {
+    "commit": "336a7063ae0d6313a6993dfb897766d01d5ba41a",
+    "dir": "sources/github_com_PL_ML_code2inv"
+  }
+}
